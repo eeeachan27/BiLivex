@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BiLivex - 哔哩哔哩直播增强
 // @namespace    https://github.com/eeeachan27/BiLivex
-// @version      3.3.4
+// @version      3.3.5
 // @license      MIT
 // @description  B站直播间增强工具：同步时间状态、温和自动追帧、原生弹幕字体记忆、评论区固定入口、六分类悬浮窗、带弹幕画中画、仅音频模式、直播间净化、特别关注开播提醒、独轮车、弹幕 +1、收藏夹、小尾巴、一键点赞及可选观看设置。开源地址：https://github.com/eeeachan27/BiLivex
 // @author       eeeachan27
@@ -178,10 +178,17 @@
     return '';
   }
 
+  function readActivityLabColorMode(authorityDocument) {
+    const mode = authorityDocument?.documentElement?.getAttribute('data-bilivex-live-lab-mode');
+    return mode === 'dark' || mode === 'light' ? mode : '';
+  }
+
   function resolveColorMode(preference, ownerDocument, authorityDocument) {
     if (preference.colorMode !== 'auto') return { mode: preference.colorMode, source: '手动设置' };
     const site = readSiteColorMode(authorityDocument) || readSiteColorMode(ownerDocument);
     if (site) return { mode: site, source: '直播间' };
+    const lab = readActivityLabColorMode(authorityDocument);
+    if (lab) return { mode: lab, source: '直播间实验室' };
     return { mode: 'light', source: '直播间默认外观' };
   }
 
@@ -205,21 +212,49 @@
     if (root.getAttribute('data-bilivex-color-mode') !== mode) root.setAttribute('data-bilivex-color-mode', mode);
   }
 
-  function createAppearanceController(ownerDocument, authorityDocument) {
+  function syncActivityPlayerLab(ownerDocument, authorityDocument, mirroredDark) {
+    if (ownerDocument === authorityDocument) return false;
+    try {
+      const view = ownerDocument.defaultView, frame = view.frameElement;
+      const current = new URL(view.location.href);
+      if (!frame?.isConnected || frame.ownerDocument !== authorityDocument || current.origin !== 'https://live.bilibili.com' ||
+          !current.pathname.startsWith('/blanc/') || !liveRoomPathId(current.href) || current.searchParams.get('liteVersion') !== 'true') return false;
+      const mode = readActivityLabColorMode(authorityDocument);
+      const siteMode = readSiteColorMode(ownerDocument);
+      // 播放子页已有明确的原生浅色信号时，放弃先前代写的深色。
+      if (siteMode === 'light' || (!mirroredDark && (mode !== 'dark' || siteMode))) return false;
+      const dark = mode === 'dark', root = ownerDocument.documentElement;
+      const flags = (root.getAttribute('lab-style') || '').match(/[^\s,;]+/g) || [];
+      if (dark !== flags.includes('dark')) {
+        root.setAttribute('lab-style', (dark ? [...flags, 'dark'] : flags.filter(flag => flag !== 'dark')).join(','));
+      }
+      // 原生 changeTheme 会保存全站主题 Cookie，这里仅切换播放子页已加载的原生配色表。
+      const css = ownerDocument.querySelector('link#__css-map__');
+      const base = 'https://s1.hdslb.com/bfs/static/jinkela/long/laputa-css/';
+      const wanted = base + (dark ? 'dark.css' : 'light.css');
+      const previous = base + (dark ? 'light.css' : 'dark.css');
+      if (css?.href === previous) css.href = wanted;
+      return dark;
+    } catch (error) { return mirroredDark; }
+  }
+
+  function createAppearanceController(ownerDocument, authorityDocument, siteFallbackDocument = ownerDocument) {
     const ownerWindow = ownerDocument.defaultView;
     if (!authorityDocument) {
       try { authorityDocument = ownerWindow.top.document; } catch (error) { authorityDocument = ownerDocument; }
     }
-    let observer = null, listenerId = null, active = false, queued = false, previous = '';
+    let observer = null, listenerId = null, active = false, queued = false, previous = '', mirroredDark = false;
+    let labRoom = '', labChecked = false, labRequest = null;
     const controller = { state: null, onChange: null, refresh, dispose };
     function refresh(confirmedPreference) {
       if (!active || !ownerDocument.documentElement) return;
+      mirroredDark = syncActivityPlayerLab(ownerDocument, authorityDocument, mirroredDark);
       let stored = confirmedPreference || controller.state || {};
       if (!confirmedPreference) {
         try { stored = JSON.parse(GM_getValue('bilivex_cfg') || '{}'); } catch (error) { /* 读取失败时保留已确认的外观。 */ }
       }
       const preference = normalizeAppearancePreference(stored);
-      const resolved = resolveColorMode(preference, ownerDocument, authorityDocument);
+      const resolved = resolveColorMode(preference, siteFallbackDocument, authorityDocument);
       const colors = appearanceColors(resolved.mode, preference.theme);
       const state = { ...preference, ...resolved, colors };
       applyAppearanceColors(ownerDocument.documentElement, colors, state.mode);
@@ -247,27 +282,66 @@
       queued = true;
       Promise.resolve().then(() => { queued = false; refresh(); });
     }
+    function checkActivityLab(force = false) {
+      if (!active || ownerDocument !== authorityDocument || ownerWindow !== ownerWindow.top) return;
+      const room = liveRoomPathId(ownerWindow.location.href);
+      const activity = room && ownerDocument.querySelector('.rendererRoot, #main.live-activity-full-main') ? room : '';
+      if (labRoom !== activity) {
+        labRoom = activity;
+        labRequest?.abort(); labRequest = null; labChecked = false;
+        ownerDocument.documentElement?.removeAttribute('data-bilivex-live-lab-mode');
+      }
+      if (!labRoom || labRequest || labChecked && !force) return;
+      labChecked = true;
+      const request = new ownerWindow.AbortController();
+      labRequest = request;
+      const timer = ownerWindow.setTimeout(() => request.abort(), 5000);
+      // 普通直播间使用该接口载入账号实验室配置，活动页只取其中的深色选项。
+      const url = 'https://api.live.bilibili.com/xlive/web-ucenter/v1/labs/InfoPlugs';
+      ownerWindow.fetch(url, { credentials: 'include', signal: request.signal }).then(response => response.ok ? response.json() : null).then(data => {
+        if (!active || labRequest !== request || request.signal.aborted || liveRoomPathId(ownerWindow.location.href) !== labRoom) return;
+        const status = data?.code === 0 ? data.data?.configs?.dark?.status : null;
+        if (status === 0 || status === 1) ownerDocument.documentElement.setAttribute('data-bilivex-live-lab-mode', status === 1 ? 'dark' : 'light');
+        else if (data?.code === -101) ownerDocument.documentElement.removeAttribute('data-bilivex-live-lab-mode');
+      }).catch(() => { /* 账户偏好暂时不可用时继续以现有页面外观为准。 */ }).finally(() => {
+        ownerWindow.clearTimeout(timer);
+        if (labRequest === request) labRequest = null;
+      });
+    }
+    function onFocus() { checkActivityLab(true); }
+    function onFrameLoad(event) { if (event.target?.tagName === 'IFRAME') checkActivityLab(); }
+    function onRoomChange() { checkActivityLab(); }
     function pause() {
       active = false; observer?.disconnect(); observer = null;
+      labRequest?.abort(); labRequest = null; labChecked = false;
       if (listenerId != null) { try { GM_removeValueChangeListener(listenerId); } catch (error) { /* 文档退出时清理。 */ } listenerId = null; }
     }
     function resume() {
       if (active) return;
       active = true;
       observer = new ownerWindow.MutationObserver(schedule);
-      for (const doc of new Set([ownerDocument, authorityDocument])) {
-        if (doc?.documentElement) observer.observe(doc.documentElement, { attributes: true, attributeFilter: ['lab-style'] });
+      for (const doc of new Set([authorityDocument, siteFallbackDocument])) {
+        if (doc?.documentElement) observer.observe(doc.documentElement, { attributes: true, attributeFilter: ['lab-style', 'data-bilivex-live-lab-mode'] });
       }
       try { listenerId = GM_addValueChangeListener('bilivex_cfg', schedule); } catch (error) { /* 设置保存和页面恢复时仍会刷新。 */ }
       refresh();
+      checkActivityLab();
     }
     function onHide(event) { if (event.persisted) pause(); else dispose(); }
     function onReady() { if (active) { pause(); resume(); } }
     function dispose() {
       pause(); ownerWindow.removeEventListener('pagehide', onHide); ownerWindow.removeEventListener('pageshow', resume);
+      ownerWindow.removeEventListener('focus', onFocus);
+      ownerWindow.removeEventListener('bilivex-room-context-change', onRoomChange);
+      ownerDocument.removeEventListener('load', onFrameLoad, true);
       ownerDocument.removeEventListener('DOMContentLoaded', onReady);
     }
     ownerWindow.addEventListener('pagehide', onHide); ownerWindow.addEventListener('pageshow', resume);
+    if (ownerDocument === authorityDocument) {
+      ownerWindow.addEventListener('focus', onFocus);
+      ownerWindow.addEventListener('bilivex-room-context-change', onRoomChange);
+      ownerDocument.addEventListener('load', onFrameLoad, true);
+    }
     ownerDocument.addEventListener('DOMContentLoaded', onReady, { once: true });
     resume();
     return controller;
@@ -1132,7 +1206,7 @@
     floatDmPlus: true,         // 弹幕 +1 功能开关
     autoHighestQuality: false, // 播放器就绪后选择当前账号可用的最高固定画质
     autoWebMode: false,        // 播放器就绪后自动进入 B 站网页模式
-    blockP2PUpload: false,     // 使用 B 站原生 wpdP2PType=0 初始化路径
+    blockP2PUpload: false,     // 优先使用 B 站原生 HLS 无 P2P 路径
     panelCollapsed: false,     // 侧边菜单折叠
     panelPos: null,            // 拖拽后的面板位置 {left,top}，null 表示未拖拽过，使用默认+避让
     panelAnchor: null,         // 面板沿 left/right 一侧锚定，尺寸变化时保持同侧
@@ -1149,8 +1223,14 @@
   // 独立存储可避免任一旧 cfg 快照在收起菜单时覆盖刚新增的收藏。
   const FAVORITES_STORAGE_KEY = 'bilivex_favorites';
   const BOOLEAN_CFG_KEYS = ['autoHighestQuality', 'autoWebMode', 'blockP2PUpload'];
-  const P2P_URL_MARKER_KEY = 'bilivex_p2p_url_marker_v1';
-  const P2P_RELOAD_MARKER_KEY = 'bilivex_p2p_reload_marker_v1';
+  const P2P_LEDGER_KEY = 'bilivex_p2p_url_v2';
+  const P2P_ENTRY_KEY = 'bilivexP2PEntryV2';
+  const P2P_ERROR_SELECTOR = '.web-player-error-panel .web-player-error-code';
+  const P2P_STATUS_EVENT = 'bilivex-p2p-status';
+  const P2P_NOTE_ATTRIBUTE = 'data-bilivex-p2p-note';
+  const P2P_OWNER_ATTRIBUTE = 'data-bilivex-p2p-owner';
+  const P2P_ACTION_EVENT = 'bilivex-p2p-action';
+  const P2P_ACTION_ATTRIBUTE = 'data-bilivex-p2p-action';
 
   function normalizeFavoriteText(value) {
     if (typeof value !== 'string') return '';
@@ -1282,114 +1362,164 @@
     return latest.tailEnabled && latest.tailText ? latest.tailText : '';
   }
 
-  function isP2PManagedPage(href) {
-    try {
-      const url = new URL(href, location.href);
-      if (url.hostname !== 'live.bilibili.com') return false;
-      return /^\/(?:blanc\/)?\d+(?:\/|$)/.test(url.pathname) ||
-        /^\d+$/.test(url.searchParams.get('room_id') || url.searchParams.get('roomid') || '');
-    } catch (e) {
-      return false;
-    }
+  function p2pEnabledUrl(href, mode = '-1') {
+    if (!liveRoomPathId(href)) return '';
+    const url = new URL(href);
+    const fields = url.search ? url.search.slice(1).split('&') : [];
+    const matching = fields.map((field, index) => new globalThis.URLSearchParams(field).has('wpdP2PType') ? index : -1).filter(index => index >= 0);
+    if (matching.length > 1 || url.searchParams.get('wpdP2PType') === mode) return '';
+    const parameter = 'wpdP2PType=' + mode;
+    if (matching.length) fields[matching[0]] = parameter;
+    else fields.push(parameter);
+    return url.origin + url.pathname + '?' + fields.join('&') + url.hash;
   }
 
-  function p2pPageKey(href) {
-    try {
-      const url = new URL(href, location.href);
-      return url.origin + url.pathname;
-    } catch (e) {
-      return '';
-    }
+  function p2pHasDisabledMode(href) {
+    const values = new URL(href).searchParams.getAll('wpdP2PType');
+    return values.length === 1 && (values[0] === '-1' || values[0] === '0');
   }
 
-  function readSessionJson(storage, key) {
+  function readP2PLedger(view) {
     try {
-      const raw = storage.getItem(key);
-      const value = raw ? JSON.parse(raw) : null;
-      return value && typeof value === 'object' ? value : null;
-    } catch (e) {
-      return null;
-    }
+      const raw = view.sessionStorage.getItem(P2P_LEDGER_KEY);
+      if (raw === null) return { version: 2, entries: {}, paused: [] };
+      const value = JSON.parse(raw);
+      if (value?.version === 2 && value.entries && typeof value.entries === 'object' && !Array.isArray(value.entries) &&
+          Array.isArray(value.paused) && value.paused.every(item => Array.isArray(item?.rooms) && item.rooms.every(room => typeof room === 'string'))) return value;
+    } catch (error) { /* 读取结果不明确时保留 URL。 */ }
+    return null;
   }
 
-  function writeSessionJson(storage, key, value) {
+  function writeP2PLedger(view, ledger) {
     try {
-      if (value) storage.setItem(key, JSON.stringify(value));
-      else storage.removeItem(key);
-      return true;
-    } catch (e) {
-      return false;
-    }
+      const raw = JSON.stringify(ledger);
+      view.sessionStorage.setItem(P2P_LEDGER_KEY, raw);
+      return view.sessionStorage.getItem(P2P_LEDGER_KEY) === raw;
+    } catch (error) { return false; }
   }
 
-  function getP2PTargetUrl(href, enabled, marker) {
-    if (!isP2PManagedPage(href)) return href;
-    const url = new URL(href, location.href);
+  function p2pSameAddress(left, right, aliases) {
+    const leftRoom = liveRoomPathId(left), rightRoom = liveRoomPathId(right);
+    if (!leftRoom || !rightRoom) return false;
+    const source = new URL(left), target = new URL(right);
+    if (source.origin !== target.origin || source.search !== target.search) return false;
+    return source.pathname === target.pathname || aliases.includes(leftRoom) && aliases.includes(rightRoom) &&
+      source.pathname.startsWith('/blanc/') === target.pathname.startsWith('/blanc/');
+  }
+
+  function p2pOwnedEntry(href, token, entries, aliases) {
+    if (typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token)) return null;
+    const item = entries[token];
+    if (!item?.before || !item.applied || typeof item.topRoom !== 'string') return null;
+    // 兼容本页由旧候选写入的 0，关闭或回退时仍可按原凭据恢复。
+    if (p2pEnabledUrl(item.before) !== item.applied && p2pEnabledUrl(item.before, '0') !== item.applied) return null;
+    if (!p2pSameAddress(href, item.applied, aliases)) return null;
+    // 片段随页面交互变化时，恢复沿用当前片段。
+    const current = new URL(href);
+    const before = new URL(item.before);
+    before.hash = current.hash;
+    return { ...item, token, restore: before.href };
+  }
+
+  function p2pPageState(view) {
+    const raw = view.history.state;
+    if (raw === null) return {};
+    if (Object.prototype.toString.call(raw) === '[object Object]') return { ...raw };
+    return null;
+  }
+
+  function p2pRoomAliases(view) {
+    const own = liveRoomPathId(view.location.href);
+    const top = liveRoomPathId(view.top.location.href);
+    const canonical = canonicalRoom(view.document, false);
+    const topCanonical = view === view.top ? canonical : canonicalRoom(view.top.document, false);
+    if (!own || !top) return [];
+    if (view !== view.top && own !== top && own !== topCanonical && (!canonical || canonical !== topCanonical)) {
+      // 赛事外壳可能没有房间变量，采用已确认的内嵌播放器地址。
+      if (topCanonical || p2pPlayerRoots(view.top.document).length || !p2pEmbedMatches(view)) return [];
+    }
+    return [...new Set([own, top, canonical, topCanonical].filter(Boolean))];
+  }
+
+  function p2pEmbedMatches(view) {
+    const frame = view.frameElement;
+    if (!frame?.isConnected || !view.location.pathname.startsWith('/blanc/')) return false;
+    const own = liveRoomPathId(view.location.href);
+    const peers = [...frame.ownerDocument.querySelectorAll('iframe[src]')].filter(node => {
+      try {
+        const url = new URL(node.getAttribute('src'), node.ownerDocument.baseURI);
+        return url.pathname.startsWith('/blanc/') && !!liveRoomPathId(url.href);
+      } catch (error) { return false; }
+    });
+    if (peers.length !== 1 || peers[0] !== frame) return false;
+    return liveRoomPathId(new URL(frame.getAttribute('src'), frame.ownerDocument.baseURI).href) === own;
+  }
+
+  function p2pPauseFor(ledger, aliases) {
+    return ledger?.paused.find(item => item.rooms.some(room => aliases.includes(room))) || null;
+  }
+
+  function p2pNavigationToken(view, entry, aliases) {
+    const requested = view.performance.getEntriesByType('navigation')[0]?.name;
+    return entry && p2pSameAddress(requested, entry.applied, aliases) ? entry.token : '';
+  }
+
+  function applyP2PAddress(view, enabled, ledger, aliases) {
+    const href = view.location.href;
+    const state = p2pPageState(view);
+    if (!state || !ledger || !aliases.length) return false;
+    const owned = p2pOwnedEntry(href, state[P2P_ENTRY_KEY], ledger.entries, aliases);
     if (enabled) {
-      url.searchParams.set('wpdP2PType', '0');
-    } else if (marker && marker.pageKey === p2pPageKey(href)) {
-      if (marker.hadValue) url.searchParams.set('wpdP2PType', marker.value);
-      else url.searchParams.delete('wpdP2PType');
-    }
-    return url.href;
-  }
-
-  function prepareP2PUrl(href, enabled, storage) {
-    if (!isP2PManagedPage(href)) return { changed: false, href };
-    const url = new URL(href, location.href);
-    const pageKey = p2pPageKey(href);
-    const stored = readSessionJson(storage, P2P_URL_MARKER_KEY);
-    const markers = stored && stored.pages && typeof stored.pages === 'object' ? stored.pages : {};
-    if (stored && stored.pageKey && !markers[stored.pageKey]) markers[stored.pageKey] = stored;
-    let marker = markers[pageKey];
-    if (enabled) {
-      if (url.searchParams.get('wpdP2PType') === '0') {
-        return { changed: false, href: url.href };
-      }
-      if (!marker) {
-        marker = {
-          pageKey,
-          hadValue: url.searchParams.has('wpdP2PType'),
-          value: url.searchParams.get('wpdP2PType') || '',
-        };
-        markers[pageKey] = marker;
-        writeSessionJson(storage, P2P_URL_MARKER_KEY, { pages: markers });
-      }
-      return { changed: true, href: getP2PTargetUrl(url.href, true) };
-    }
-    if (!marker) {
-      return { changed: false, href: url.href };
-    }
-    const nextHref = url.searchParams.get('wpdP2PType') === '0'
-      ? getP2PTargetUrl(url.href, false, marker)
-      : url.href;
-    delete markers[pageKey];
-    writeSessionJson(storage, P2P_URL_MARKER_KEY, Object.keys(markers).length ? { pages: markers } : null);
-    return { changed: nextHref !== url.href, href: nextHref };
-  }
-
-  function clearSatisfiedP2PReloadMarker(storage, href) {
-    const marker = readSessionJson(storage, P2P_RELOAD_MARKER_KEY);
-    if (marker && marker.href === href) writeSessionJson(storage, P2P_RELOAD_MARKER_KEY, null);
-  }
-
-  function applyEarlyP2PSetting(enabled) {
-    try {
-      const currentHref = location.href;
-      clearSatisfiedP2PReloadMarker(sessionStorage, currentHref);
-      const target = prepareP2PUrl(currentHref, enabled, sessionStorage);
-      if (!target.changed) return false;
-      history.replaceState(history.state, '', target.href);
-      clearSatisfiedP2PReloadMarker(sessionStorage, target.href);
+      if (p2pPauseFor(ledger, aliases) || p2pHasDisabledMode(href)) return false;
+      const applied = p2pEnabledUrl(href);
+      if (!applied) return false;
+      const token = view.crypto.randomUUID();
+      ledger.entries[token] = { before: href, applied, topRoom: liveRoomPathId(view.top.location.href) };
+      Object.keys(ledger.entries).slice(0, -64).forEach(key => delete ledger.entries[key]);
+      if (!writeP2PLedger(view, ledger)) return false;
+      view.history.replaceState({ ...state, [P2P_ENTRY_KEY]: token }, '', applied);
       return true;
-    } catch (e) {
-      return false;
     }
+    if (!owned || !aliases.includes(owned.topRoom)) return false;
+    // 原地址对应的新文档到达之前保留记录及凭据。
+    view.history.replaceState(state, '', owned.restore);
+    return true;
+  }
+
+  function applyEarlyP2PSetting(enabled, initial = false) {
+    try {
+      if (window !== window.top && !p2pEmbedMatches(window)) return;
+      const ledger = readP2PLedger(window);
+      const aliases = p2pRoomAliases(window);
+      if (!ledger || !aliases.length) return;
+      const state = p2pPageState(window);
+      const token = state?.[P2P_ENTRY_KEY];
+      const arrival = ledger.entries[token];
+      const pause = p2pPauseFor(ledger, aliases);
+      const knownAliases = [...new Set([...aliases, ...(pause?.rooms || [])])];
+      if (initial && arrival && p2pSameAddress(arrival.before, location.href, knownAliases) && knownAliases.includes(arrival.topRoom)) {
+        delete ledger.entries[token];
+        if (writeP2PLedger(window, ledger)) {
+          delete state[P2P_ENTRY_KEY];
+          history.replaceState(Object.keys(state).length ? state : null, '', location.href);
+        }
+      }
+      // 页面头部已有主题等脚本时仍可早于原生播放器；已开始加载的播放器继续走补应用。
+      const beforePlayer = initial && document.readyState === 'loading' && !getPageLivePlayer() &&
+        !document.querySelector('#node-ssr-player, script[src*="/live-web-player/"], #live-player video, .live-player-mounter video');
+      const lateStartup = initial && enabled && !pause && !beforePlayer;
+      // 播放器已可能读取旧地址时，等唯一来源就绪后由补应用执行实际导航。
+      const changed = !lateStartup && (enabled || token) && applyP2PAddress(window, enabled && !pause, ledger, aliases);
+      if (!initial || !enabled || pause) return;
+      const entry = p2pOwnedEntry(location.href, p2pPageState(window)?.[P2P_ENTRY_KEY], ledger.entries, aliases);
+      p2pStartupToken = entry && changed && beforePlayer ? entry.token : p2pNavigationToken(window, entry, aliases);
+    } catch (error) { /* URL 或播放器来源无法确认时由原生路径处理。 */ }
   }
 
   let cfg = loadCfg();
   let panelConfigUncertain = false;
-  applyEarlyP2PSetting(cfg.blockP2PUpload);
+  let p2pStartupToken = '';
+  applyEarlyP2PSetting(cfg.blockP2PUpload, true);
   // 当前主题色板
   let currentTheme = THEMES[cfg.theme] || THEMES.blue;
 
@@ -1493,9 +1623,8 @@
     const run = Promise.race([previous.then(runTask, runTask), cancelled]).finally(() => {
       nativeSendCancellations.delete(cancel); signal?.removeEventListener('abort', onAbort);
     });
-    // ponytail：当前使用全局串行队列；只有实测吞吐不足时才按直播间或账号拆分。
-    // 取消自动请求只结束该任务，后续请求仍等待前序手动请求，避免破坏串行顺序。
-    plusSendTail = signal ? previous.catch(() => {}).then(() => run).catch(() => {}) : run.catch(() => {});
+    // 调用者可以立即收到取消结果，共享队列仍须等待来自其他文档的前序请求结束。
+    plusSendTail = previous.catch(() => {}).then(() => run).catch(() => {});
     sharedRuntime.nativeSendTail = plusSendTail;
     return run;
   }
@@ -1530,8 +1659,10 @@
     return findInDocument(document) || findInDocument(panelDocument);
   }
 
+  const CHAT_SEND_WRAPPER_SELECTOR = '.chat-control-panel .chat-input-ctnr > div.send-btn-wrapper';
   const CHAT_SEND_SELECTORS = [
     'button.send-btn',
+    CHAT_SEND_WRAPPER_SELECTOR,
     '#fullscreen-danmaku-vm .send-danmaku',
     '#fullscreen-danmaku-vm button',
     'button[aria-label*="发送"]',
@@ -1540,13 +1671,18 @@
     '.send-button',
   ];
 
-  function isEnabledChatSendButton(button, input) {
+  function isEnabledChatSendButton(button, input, allowEmptyWrapper = false) {
     if (!button || button === input || button.disabled || button.getAttribute('aria-disabled') === 'true') {
       return false;
     }
     const scope = input && input.closest('#fullscreen-danmaku-vm, .chat-control-panel, .chat-input-outer, .chat-input-panel');
     if (scope && !scope.contains(button)) return false;
     if (!CHAT_SEND_SELECTORS.some((selector) => button.matches(selector))) return false;
+    // 新版发送区在空草稿时收起，准备独轮车可识别，实际提交仍要求控件显示。
+    if (button.matches(CHAT_SEND_WRAPPER_SELECTOR) &&
+        (!input || button.hasAttribute('disabled') || button.parentElement !== input.closest('.chat-input-ctnr') ||
+         ((input.value || !allowEmptyWrapper) && (!button.getBoundingClientRect().width ||
+           button.ownerDocument.defaultView.getComputedStyle(button).visibility !== 'visible')))) return false;
     // 参考项目的全屏通用按钮只在文案确认为“发送”时采用，避免误点表情或设置按钮。
     if (button.matches('#fullscreen-danmaku-vm button') &&
         !button.matches('.send-danmaku, .send-btn') &&
@@ -1657,7 +1793,7 @@
   });
 
   function emojiHashFromSrc(src) {
-    const match = String(src || '').match(/bfs\/(?:live|emote)\/([0-9a-f]+)/i);
+    const match = String(src || '').match(/bfs\/(?:live|emote|garb)\/([0-9a-f]+)/i);
     return match ? match[1].toLowerCase() : '';
   }
 
@@ -1669,45 +1805,179 @@
     if (tab && !tab.classList.contains('active')) tab.click();
   }
 
-  function findEmoticonItem(ownerDocument, hash) {
-    if (!ownerDocument || !hash) return null;
-    const scope = ownerDocument.fullscreenElement || ownerDocument;
-    const items = Array.from(scope.querySelectorAll('.emoticon-item'));
-    if (scope !== ownerDocument) items.push(...ownerDocument.querySelectorAll('.emoticon-item'));
-    return items.find((item) => {
-      const image = item.querySelector('img');
-      return image && emojiHashFromSrc(image.getAttribute('src') || image.src) === hash;
-    }) || null;
+  function roomEmoticonUnique(value) {
+    return typeof value === 'string' && value.length <= 150 &&
+      /^(?:(?:room_\d+_|official_|emoji_)\d+|upower_\[[^\x00-\x1f\x7f]+\])$/.test(value) ? value : '';
   }
 
-  async function clickNativeSpecialEmoji(ownerDocument, hash, requestId, canClick, waitDelay = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+  function roomEmoticonContext(ownerDocument) {
+    try {
+      const view = ownerDocument.defaultView, room = canonicalRoom(ownerDocument);
+      const page = ownerDocument === document && typeof unsafeWindow !== 'undefined' ? unsafeWindow : view;
+      const path = roomIdFromUrl(view.location.href) || (view.location.href === 'about:blank' ? roomIdFromUrl(panelWindow.location.href) : '');
+      if (!/^[1-9]\d*$/.test(room) || !path || !isLiveRoomContext(view)) return '';
+      return [room, path, page.BilibiliLive?.UID || ''].join(':');
+    } catch (error) { return ''; }
+  }
+
+  function roomEmoticonCache(ownerDocument) {
+    const catalogs = sharedRuntime.roomEmoticons || (sharedRuntime.roomEmoticons = new WeakMap());
+    const key = roomEmoticonContext(ownerDocument);
+    if (!key) return null;
+    let catalog = catalogs.get(ownerDocument);
+    if (catalog?.key !== key) {
+      catalog?.abort?.();
+      catalog = { key, room: key.split(':')[0], expires: 0, official: null, pending: null, wheel: null };
+      catalogs.set(ownerDocument, catalog);
+    }
+    if (catalog.expires <= Date.now()) catalog.official = null;
+    return catalog;
+  }
+
+  async function readRoomEmoticons(ownerDocument, refresh = false) {
+    const catalog = roomEmoticonCache(ownerDocument);
+    if (!catalog) return null;
+    if (catalog.pending) return catalog.pending;
+    if (!refresh && catalog.expires > Date.now()) return catalog.official;
+    const view = ownerDocument.defaultView;
+    const controller = new view.AbortController();
+    const cancel = () => controller.abort();
+    const timeout = view.setTimeout(cancel, 3500);
+    catalog.abort = cancel;
+    view.addEventListener('pagehide', cancel, { once: true });
+    catalog.pending = Promise.resolve().then(async () => {
+      try {
+        // 只读当前直播间目录，由浏览器携带会话，沿用表情单项权限。
+        const url = 'https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=' + catalog.room;
+        const response = await panelWindow.fetch(url, { credentials: 'include', signal: controller.signal });
+        const body = response.ok ? await response.json() : null;
+        if (controller.signal.aborted || roomEmoticonContext(ownerDocument) !== catalog.key ||
+            body?.code !== 0 || !Array.isArray(body.data?.data)) return null;
+        const items = body.data.data.flatMap(pack => {
+          if (!Array.isArray(pack?.emoticons)) return [];
+          const packageId = 'api-' + pack.pkg_type + '-' + pack.pkg_id;
+          const packageIcon = pipEmojiUrl(pack.current_cover);
+          const packageName = typeof pack.pkg_name === 'string' ? pack.pkg_name.slice(0, 80) : '';
+          return pack.emoticons.flatMap(item => {
+            const unique = roomEmoticonUnique(item?.emoticon_unique), src = pipEmojiUrl(item?.url);
+            const hash = emojiHashFromSrc(src);
+            if (!unique || !hash) return [];
+            const label = typeof item.emoji === 'string' && item.emoji.trim().slice(0, 80) || '房间专属表情';
+            const inputText = unique.startsWith('emoji_') && /^\[[^\]\r\n]{1,78}\]$/.test(label) ? label : '';
+            return [{ id: 'special:' + hash, unique, hash, src, label, inputText, packageId, packageIcon, packageName, allowed: item.perm === 1 }];
+          });
+        });
+        catalog.official = items;
+        catalog.expires = Date.now() + 60000;
+        return items;
+      } catch (error) { return null; }
+      finally {
+        view.clearTimeout(timeout);
+        view.removeEventListener('pagehide', cancel);
+        if (catalog.expires <= Date.now()) {
+          catalog.official = null;
+          catalog.expires = Date.now() + 3000;
+        }
+        catalog.pending = null;
+        catalog.abort = null;
+      }
+    });
+    return catalog.pending;
+  }
+
+  function matchRoomEmoticon(items, payload) {
+    if (!items) return null;
+    const unique = roomEmoticonUnique(payload.unique);
+    const matches = items.filter(item => unique ? item.unique === unique : item.hash === payload.hash);
+    // 一个图片资源可能出现在不同权限的表情项中，图片冲突时必须有原生唯一标识。
+    if (!matches.length) return unique && items.some(item => item.hash === payload.hash) ? { allowed: false } : null;
+    if (matches.some(item => item.unique !== matches[0].unique || item.allowed !== matches[0].allowed)) return { allowed: false };
+    return matches[0];
+  }
+
+  function nativeEmoticonButton(ownerDocument) {
+    const selector = '.emoticons-panel[title="表情包"], .icon-right-part .emoticons-panel, .emoticons-panel';
+    return ownerDocument.fullscreenElement?.querySelector(selector) || ownerDocument.querySelector(selector);
+  }
+
+  function nativeEmoticonImage(image) {
+    return image?.getAttribute('src') || image?.getAttribute('data-src') || image?.currentSrc || '';
+  }
+
+  function nativeEmoticonAllowed(item) {
+    return !item.closest('[disabled],[aria-disabled="true"],.disabled,.locked') &&
+      !item.querySelector('.locked,[aria-label*="未解锁"]');
+  }
+
+  function findEmoticonItem(ownerDocument, payload, entry = null) {
+    const scope = ownerDocument.fullscreenElement || ownerDocument;
+    const expectedUnique = roomEmoticonUnique(payload.unique) || entry?.unique || '';
+    const expectedHash = entry?.hash || payload.hash;
+    const scoped = [...scope.querySelectorAll('.emoticon-item')];
+    const all = scope === ownerDocument ? scoped : [...ownerDocument.querySelectorAll('.emoticon-item')];
+    const identifier = item => item.getAttribute('data-emoticon-unique');
+    if (expectedUnique) {
+      let exact = scoped.filter(item => identifier(item) === expectedUnique);
+      if (!exact.length && scoped !== all) exact = all.filter(item => identifier(item) === expectedUnique);
+      // 已找到确切标识时，锁定状态优先于相同图片的其他项。
+      if (exact.length) return exact.find(nativeEmoticonAllowed) || null;
+    }
+    if (!expectedHash) return null;
+    const matches = all.filter(item => {
+      const explicit = identifier(item);
+      return (!explicit || !expectedUnique || explicit === expectedUnique) &&
+        emojiHashFromSrc(nativeEmoticonImage(item.querySelector('img'))) === expectedHash;
+    });
+    if (!matches.length) return null;
+    const commonUnique = roomEmoticonUnique(identifier(matches[0]));
+    if (matches.length > 1 && (!commonUnique || matches.some(item => identifier(item) !== commonUnique))) return null;
+    const preferred = scope !== ownerDocument && matches.find(item => scope.contains(item) && nativeEmoticonAllowed(item));
+    return preferred || matches.find(nativeEmoticonAllowed) || null;
+  }
+
+  async function clickNativeSpecialEmoji(ownerDocument, payload, requestId, canClick, waitDelay = ms => new Promise(resolve => setTimeout(resolve, ms))) {
     const current = () => typeof canClick !== 'function' || canClick();
     const cancelled = { status: 'cancelled', message: '任务已停止、输入变化或直播间已变化' };
     if (!current()) return cancelled;
-    const scope = ownerDocument.fullscreenElement || ownerDocument;
-    const panelButton = scope.querySelector('.emoticons-panel[title="表情包"], .icon-right-part .emoticons-panel, .emoticons-panel') ||
-      ownerDocument.querySelector('.emoticons-panel[title="表情包"], .icon-right-part .emoticons-panel, .emoticons-panel');
-    let item = findEmoticonItem(ownerDocument, hash);
-    if (!item && panelButton) panelButton.click();
-    for (let attempt = 0; attempt < 10 && !item; attempt += 1) {
-      if (await waitDelay(150) === false) return cancelled;
-      if (!current()) return cancelled;
-      item = findEmoticonItem(ownerDocument, hash);
-      if (!item && panelButton && attempt < 2) panelButton.click();
+    const catalog = roomEmoticonCache(ownerDocument);
+    const currentEntry = () => matchRoomEmoticon(catalog?.expires > Date.now() ? catalog.official : null, payload);
+    let entry = currentEntry();
+    if (entry?.allowed === false) return { status: 'failed', message: '当前表情尚未解锁' };
+    const panelButton = nativeEmoticonButton(ownerDocument);
+    let item = findEmoticonItem(ownerDocument, payload, entry);
+    if (!item && panelButton) {
+      panelButton.click();
+      if (!entry) void readRoomEmoticons(ownerDocument);
     }
-    if (!item) return { status: 'failed', message: '未找到对应的特殊表情，可能尚未解锁' };
+    let packageOpened = false;
+    for (let attempt = 0; attempt < 24 && !item && (attempt < 10 || catalog?.pending || packageOpened); attempt += 1) {
+      if (await waitDelay(150) === false || !current()) return cancelled;
+      entry = currentEntry();
+      if (entry?.allowed === false) return { status: 'failed', message: '当前表情尚未解锁' };
+      item = findEmoticonItem(ownerDocument, payload, entry);
+      if (!item && !packageOpened && entry?.packageIcon) {
+        const hash = emojiHashFromSrc(entry.packageIcon);
+        const tabs = [...ownerDocument.querySelectorAll('.tab-pane-item')].filter(tab =>
+          emojiHashFromSrc(nativeEmoticonImage(tab.querySelector('img'))) === hash);
+        if (tabs.length === 1) {
+          packageOpened = true;
+          if (!tabs[0].classList.contains('active')) tabs[0].click();
+        }
+      }
+    }
+    if (!item) return { status: 'failed', message: '本房原生表情面板未提供可用的对应表情' };
     if (!current()) return cancelled;
     activateEmoticonTab(item);
-    if (await waitDelay(60) === false) return cancelled;
-    const readyItem = findEmoticonItem(ownerDocument, hash);
-    if (!readyItem) return { status: 'failed', message: '特殊表情面板已关闭，请重试' };
-    if (!current()) return cancelled;
+    if (await waitDelay(60) === false || !current()) return cancelled;
+    entry = currentEntry();
+    const readyItem = entry?.allowed !== false && findEmoticonItem(ownerDocument, payload, entry);
+    if (!readyItem) return { status: 'failed', message: '当前表情已关闭或不可用，请重试' };
     readyItem.click();
-    tracePlus('dom-emoticon-click', { requestId, hash });
+    tracePlus('dom-emoticon-click', { requestId, hash: payload.hash });
     return { status: 'triggered', message: '已触发原生表情发送，无法确认服务端结果' };
   }
 
-  async function sendSpecialEmoji(hash, requestId, roomId, options = {}) {
+  async function sendSpecialEmoji(payload, requestId, roomId, options = {}) {
     const epoch = nativeSendEpoch;
     const current = () => nativeSendCurrent(epoch) && !options.signal?.aborted && (!options.canContinue || options.canContinue());
     const input = await waitForNativeChatInput(null, current);
@@ -1718,7 +1988,7 @@
     if (!roomMatches()) return { status: 'cancelled', message: '直播间已变化，取消发送' };
     const busy = () => !!input.value || composingInputs.has(input);
     if (busy()) return { status: 'user-busy', message: '请先处理输入框草稿或完成输入，再重试' };
-    const result = await clickNativeSpecialEmoji(ownerDocument, hash, requestId,
+    const result = await clickNativeSpecialEmoji(ownerDocument, payload, requestId,
       () => current() && roomMatches() && input.isConnected && findChatInput() === input && !busy());
     if (result.status === 'cancelled' && current() && roomMatches() && busy()) {
       return { status: 'user-busy', message: '输入框内容已变化，保留草稿并停止发送' };
@@ -1741,10 +2011,11 @@
     }));
     return Array.from(ownerDocument.querySelectorAll('.emoticon-item')).map(item => {
       const image = item.querySelector('img');
-      const hash = image && emojiHashFromSrc(image.getAttribute('src') || image.src);
-      if (!hash || seen.has(hash) || item.matches('[aria-disabled=true],.disabled,.locked') || item.querySelector('.locked,[aria-label*="未解锁"]')) return null;
+      const src = pipEmojiUrl(nativeEmoticonImage(image));
+      const hash = emojiHashFromSrc(src);
+      if (!hash || seen.has(hash) || !nativeEmoticonAllowed(item)) return null;
       seen.add(hash);
-      const name = resolveEmojiNameFromImg(image);
+      const name = src.includes('/bfs/garb/') ? '' : resolveEmojiNameFromImg(image);
       const explicit = String(item.getAttribute('aria-label') || item.title || image.getAttribute('aria-label') || image.title || '').trim().replace(/^\[|\]$/g, '');
       return {
         id: 'special:' + hash,
@@ -1752,26 +2023,48 @@
         hash,
         label: name ? '[' + name + ']' : (explicit || '房间专属表情'),
         inputText: name ? '[' + name + ']' : '',
-        src: image.currentSrc || image.src || '',
+        src,
       };
     }).filter(Boolean);
   }
 
-  async function discoverNativeEmoticons() {
-    const controls = strictWheelControls();
-    if (!controls || !controls.room) throw new Error('暂无法读取当前直播间表情');
-    const ownerDocument = controls.input.ownerDocument;
-    const scope = ownerDocument.fullscreenElement || ownerDocument;
-    const panelButton = scope.querySelector('.emoticons-panel[title="表情包"], .icon-right-part .emoticons-panel, .emoticons-panel') ||
-      ownerDocument.querySelector('.emoticons-panel[title="表情包"], .icon-right-part .emoticons-panel, .emoticons-panel');
-    let items = collectNativeEmoticons(ownerDocument);
-    if (!items.length && panelButton) panelButton.click();
-    for (let attempt = 0; attempt < 10 && !items.length; attempt += 1) {
-      await new Promise(resolve => setTimeout(resolve, 150));
-      items = collectNativeEmoticons(ownerDocument);
+  async function discoverNativeEmoticons(retryInitialLogin = true) {
+    const ownerDocument = wheelEmoticonDocument();
+    const catalog = roomEmoticonCache(ownerDocument);
+    if (!catalog) throw new Error('暂无法读取当前直播间表情');
+    catalog.wheel = null;
+    const current = () => roomRuntimeCurrent() && roomEmoticonContext(ownerDocument) === catalog.key &&
+      wheelEmoticonDocument() === ownerDocument;
+    const official = await readRoomEmoticons(ownerDocument, true);
+    if (!current()) {
+      const key = roomEmoticonContext(ownerDocument);
+      // 原站会先给房号、再给登录标识。只在同一房间和文档首次补齐登录时重读。
+      if (retryInitialLogin && catalog.key.endsWith(':') && key.length > catalog.key.length &&
+          key.startsWith(catalog.key) && roomRuntimeCurrent() && wheelEmoticonDocument() === ownerDocument) {
+        return discoverNativeEmoticons(false);
+      }
+      throw new Error('直播间已变化，请重新打开独轮车');
     }
-    if (!items.length) throw new Error(panelButton ? '当前没有可用表情，请确认已登录或已解锁' : '未找到 B 站原生表情入口');
-    return { room: controls.room, items };
+    const panelButton = nativeEmoticonButton(ownerDocument);
+    let native = collectNativeEmoticons(ownerDocument);
+    if (!official?.length && !native.length && panelButton) {
+      panelButton.click();
+      for (let attempt = 0; attempt < 10 && !native.length && current(); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        native = collectNativeEmoticons(ownerDocument);
+      }
+    }
+    if (!current()) throw new Error('直播间已变化，请重新打开独轮车');
+    const items = new Map();
+    for (const item of official || []) if (item.allowed && matchRoomEmoticon(official, item)?.allowed) items.set(item.id, item);
+    for (const item of native) {
+      const listed = matchRoomEmoticon(official, item);
+      if (listed?.allowed === false) continue;
+      items.set(item.id, listed ? { ...listed, inputText: listed.inputText || item.inputText } : item);
+    }
+    catalog.wheel = [...items.values()];
+    if (!items.size) throw new Error('当前没有可用表情，请确认已登录或已解锁');
+    return { room: catalog.room, items: catalog.wheel };
   }
 
   function appendTailForManualSend(ta) {
@@ -1960,15 +2253,20 @@
     return enqueuePlusSend(async () => {
       if (options.signal?.aborted || (options.canContinue && !options.canContinue()) || canonicalRoom(document) !== roomId) return { status: 'cancelled', requestId, message: '小窗或直播间已变化，取消发送' };
       const notify = message => { if (!options.silent) showToast(message); };
-      if (normalized.type === 'emoji-special' && normalized.hash) {
-        const result = await sendSpecialEmoji(normalized.hash, requestId, roomId, options);
+      const special = normalized.type === 'emoji-special' && (normalized.hash || normalized.unique);
+      const ownerDocument = special && (options.ownerDocument || findChatInput()?.ownerDocument);
+      const entry = ownerDocument && matchRoomEmoticon(roomEmoticonCache(ownerDocument)?.official, normalized);
+      const emojiText = entry?.allowed ? entry.inputText : '';
+      if (special && !emojiText) {
+        const result = await sendSpecialEmoji(normalized, requestId, roomId, options);
         tracePlus('dom-result', { requestId, status: result.status, payloadType: normalized.type });
         notify(result.message || (result.status === 'triggered' ? '已触发发送' : '发送失败'));
         return { ...result, requestId };
       }
       // 始终使用原生控件，让播放器沿用 B 站的本人弹幕状态与蓝色标识。
-      const finalText = getTailText() && !cleanText.endsWith(getTailText())
-        ? cleanText + getTailText() : cleanText;
+      const text = emojiText || cleanText;
+      const finalText = getTailText() && !text.endsWith(getTailText())
+        ? text + getTailText() : text;
       const domResult = await fillAndSend(finalText, { ...options, requestId, finalText, roomId });
       if (domResult.status === 'triggered') {
         const confirmed = await confirmTriggeredSend(domResult.input, finalText, null, domResult.beforeOwn);
@@ -2247,12 +2545,12 @@
     };
   }
 
-  function mountCommentMenuActions(mount, capturedText) {
+  function mountCommentMenuActions(mount, capturedText, payload) {
     const { menu, container } = mount;
     container.querySelectorAll('[data-bilivex-comment-action]').forEach((node) => node.remove());
     const buttons = [
       createCommentMenuButton(menu.ownerDocument, '评论+1', 'plus1', (button, point) => {
-        runPlusButtonAction(button, () => sendPlusOne(capturedText), (result) => {
+        runPlusButtonAction(button, () => sendPlusOne(payload, { ownerDocument: menu.ownerDocument, roomId: canonicalRoom(menu.ownerDocument) }), (result) => {
           if (result.status === 'confirmed') {
             showCommentActionFeedback(menu.ownerDocument, point, '✓ +1');
           }
@@ -2272,7 +2570,7 @@
         else showToast(result.status === 'limit' ? '收藏夹已达上限' : '该评论无文本内容');
       }),
     ];
-    buttons.forEach((button) => container.appendChild(button));
+    buttons.slice(0, capturedText ? buttons.length : 1).forEach((button) => container.appendChild(button));
     const restoreMenuPosition = keepCommentMenuInViewport(menu);
 
     const observer = new MutationObserver(() => {
@@ -2287,14 +2585,14 @@
     };
   }
 
-  function scheduleCommentMenuMount(ownerDocument, capturedText) {
+  function scheduleCommentMenuMount(ownerDocument, capturedText, payload) {
     const sequence = commentMenuSequence;
     const attempt = () => {
       if (sequence !== commentMenuSequence) return;
       const mount = findCommentMenuMount(ownerDocument);
       if (!mount) return;
       clearCommentMenuWaitTimers();
-      mountCommentMenuActions(mount, capturedText);
+      mountCommentMenuActions(mount, capturedText, payload);
     };
     COMMENT_MENU_WAIT_DELAYS.forEach((delay) => {
       commentMenuWaitTimers.push(setTimeout(attempt, delay));
@@ -2312,9 +2610,15 @@
       const item = target && target.closest('.chat-item.danmaku-item');
       if (!item || !list.contains(item)) return;
       const capturedText = extractChatDanmakuText(item);
+      const raw = item.dataset?.danmaku;
+      const icon = item.querySelector('.chat-emoticon img, img.chat-emoticon, .danmaku-content img[data-emoticon-unique]');
+      const unique = roomEmoticonUnique(icon?.getAttribute('data-emoticon-unique') || raw);
+      const hash = emojiHashFromSrc(pipEmojiUrl(nativeEmoticonImage(icon)));
+      const payload = (unique || hash) && !(item.dataset?.replymid && item.dataset.replymid !== '0')
+        ? { type: 'emoji-special', text: hash || unique, hash, unique } : capturedText;
       resetCommentMenuState();
-      if (!capturedText) return;
-      scheduleCommentMenuMount(item.ownerDocument, capturedText);
+      if (!payload) return;
+      scheduleCommentMenuMount(item.ownerDocument, capturedText, payload);
     };
     list.addEventListener('click', onCommentClick);
     list.dataset.bilivexCommentMenuBound = '1';
@@ -2382,8 +2686,13 @@
     if (previous.autoHighestQuality !== next.autoHighestQuality || previous.autoWebMode !== next.autoWebMode) {
       schedulePlayerEnhancements();
     }
-    if (previous.blockP2PUpload !== next.blockP2PUpload && document === panelDocument) {
-      reloadPlayerForP2P(next.blockP2PUpload);
+    if (previous.blockP2PUpload !== next.blockP2PUpload) {
+      ++p2pGeneration;
+      if (document === panelDocument) {
+        reloadPlayerForP2P(next.blockP2PUpload);
+        refreshPanelStatus();
+      }
+      observeP2PPlayer();
     }
   }
 
@@ -2418,8 +2727,7 @@
   let wheelEntry = null, wheelControl = null, wheelControlObserver = null;
   let wheelOpener = null;
   let wheelResumeTimer = null, wheelResumeRoom = '', favoriteRoomOnly = false;
-  let wheelChatDocument = null;
-  const wheelEmotionCatalog = new Map();
+  let wheelChatDocument = null, wheelPendingEmotionLoad = null;
   const wheelEmotionExpanded = new Map();
   const composingInputs = sharedRuntime.composingInputs || (sharedRuntime.composingInputs = new WeakSet());
   let wheelLastToast = { reason: '', at: 0 };
@@ -2466,6 +2774,10 @@
     return canonicalRoom(input ? input.ownerDocument : document);
   }
 
+  function wheelEmoticonDocument() {
+    return wheelChatDocument || findChatInput()?.ownerDocument || document;
+  }
+
   function strictWheelControls() {
     if (wheelChatDocument) {
       try { const frame = wheelChatDocument.defaultView.frameElement; if (frame && !frame.isConnected) return null; } catch (e) { return null; }
@@ -2474,7 +2786,9 @@
     if (!input || !input.isConnected || input.readOnly) return null;
     const control = input.closest('.chat-control-panel, #fullscreen-danmaku-vm, .chat-input-outer, .chat-input-panel');
     if (!control) return null;
-    const buttons = [...new Set(CHAT_SEND_SELECTORS.flatMap(selector => Array.from(control.querySelectorAll(selector))))].filter(button => isEnabledChatSendButton(button, input) && button.getBoundingClientRect().width > 0);
+    const buttons = [...new Set(CHAT_SEND_SELECTORS.flatMap(selector => Array.from(control.querySelectorAll(selector))))]
+      .filter(button => isEnabledChatSendButton(button, input, true) &&
+        (button.matches(CHAT_SEND_WRAPPER_SELECTOR) || button.getBoundingClientRect().width > 0));
     if (buttons.length !== 1 || buttons[0].ownerDocument !== input.ownerDocument) return null;
     return { input, button: buttons[0], control, room: canonicalRoom(input.ownerDocument) };
   }
@@ -2508,6 +2822,7 @@
   }
 
   function stopWheelForRoomChange() {
+    wheelPendingEmotionLoad = null;
     stopWheel('已换房，独轮车已停止', wheelConfig.resume.enabled);
   }
 
@@ -2520,8 +2835,10 @@
     const limit = nativeLimit > 1 ? Math.min(200, nativeLimit) : 20;
     const actualLimit = mode === 'text' && wheelConfig.text.maxLength !== 'auto' ? Math.min(limit, wheelConfig.text.maxLength) : limit;
     const emotionIds = wheelConfig.emotion.selectedByRoom[controls.room] || [];
-    const emotionCatalog = new Map((wheelEmotionCatalog.get(controls.room) || []).map(item => [item.id, item]));
-    if (mode === 'emotion' && !wheelEmotionCatalog.has(controls.room)) throw new Error('正在读取当前直播间表情，请稍候');
+    if (mode === 'emotion' && !emotionIds.length) throw new Error('请先选择至少一个表情');
+    const wheelEmoticons = mode === 'emotion' ? roomEmoticonCache(controls.input.ownerDocument)?.wheel : null;
+    const emotionCatalog = new Map((wheelEmoticons || []).map(item => [item.id, item]));
+    if (mode === 'emotion' && !wheelEmoticons) throw new Error('正在读取当前直播间表情，请稍候');
     if (mode === 'emotion' && emotionIds.some(id => !emotionCatalog.has(id))) throw new Error('所选表情在当前直播间不可用，请刷新后重新选择');
     let favoriteItems = [];
     if (mode === 'text' && wheelConfig.text.favoriteIds.length) {
@@ -2536,7 +2853,7 @@
     if (textMessages.length > 5000) throw new Error('切分后的内容过多，请缩短文字');
     const groups = mode === 'text' ? [{ id: 'text', ...wheelConfig.text, messages: textMessages, cursor: 0 }] : [{
       id: 'emotion', ...wheelConfig.emotion,
-      messages: emotionIds.map(id => ({ ...decodeWheelEmotionId(id), label: (emotionCatalog.get(id) || {}).label || '房间专属表情', inputText: (emotionCatalog.get(id) || {}).inputText || '' })).filter(message => message.type), cursor: 0,
+      messages: emotionIds.map(id => ({ ...emotionCatalog.get(id), ...decodeWheelEmotionId(id) })).filter(message => message.type), cursor: 0,
     }];
     if (!groups[0].messages.length) throw new Error(mode === 'emotion' ? '请先选择至少一个表情' : '请先准备有效内容');
     return { room: controls.room, mode, groups, groupIndex: 0, timeLimitSec: wheelConfig[mode].timeLimitSec, limit: actualLimit, compatibleLimit: !(nativeLimit > 1), favoriteItems: favoriteItems.map(item => ({ id: item.id, text: item.text })) };
@@ -2602,7 +2919,7 @@
         const warning = Array.from(controls.control.querySelectorAll('[role=alert], .input-limit-anchor, .chat-input-warning')).find(node => node.getBoundingClientRect().width && /禁言|频繁|频率|稍后再发/.test(node.textContent));
         if (warning) return { status: 'restricted' };
         const before = new Set(input.ownerDocument.querySelectorAll('.my-self'));
-        const clicked = await clickNativeSpecialEmoji(input.ownerDocument, payload.hash, 'wheel-' + token,
+        const clicked = await clickNativeSpecialEmoji(input.ownerDocument, payload, 'wheel-' + token,
           () => token === wheelToken && !!wheelRelease && nativeSendCurrent(epoch) && input.isConnected && canonicalRoom(input.ownerDocument) === room && !inputChanged && !input.value && !composingInputs.has(input),
           delay => waitWheelDelay(delay, input.ownerDocument, controller.signal));
         writing = false;
@@ -2777,10 +3094,9 @@
     const token = wheelToken;
     wheelConfig.activeSource = mode;
     try {
-      if (mode === 'emotion' && !wheelEmotionCatalog.has(room)) {
+      if (mode === 'emotion' && !roomEmoticonCache(wheelEmoticonDocument())?.wheel) {
         const result = await discoverNativeEmoticons();
         if (result.room !== room) throw new Error('直播间已变化');
-        wheelEmotionCatalog.set(room, result.items);
       }
       if (token !== wheelToken || wheelRelease || wheelResumeRoom !== room || currentWheelRoom() !== room) return;
       wheelSnapshot();
@@ -2812,6 +3128,7 @@
       if (typeof sharedRuntime.bindWheelEntry === 'function') sharedRuntime.bindWheelEntry();
       return;
     }
+    void wheelPendingEmotionLoad?.();
     const controls = strictWheelControls();
     if (wheelRelease && currentWheelRoom() !== wheelState.room) stopWheelForRoomChange();
     if (!cfg.showWheelEntry || !controls) clearWheelEntry();
@@ -2832,13 +3149,13 @@
     }
     if (!wheelEntry) {
       wheelEntry = createWheelButton(button.ownerDocument, false);
-      const rect = button.getBoundingClientRect();
+      const height = button.getBoundingClientRect().height || 28;
       wheelEntry.style.cssText = 'display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;box-sizing:border-box;padding:0;margin-right:5px;border:1px solid transparent;border-radius:50%;background:transparent;cursor:pointer;position:relative;';
-      wheelEntry.style.height = rect.height + 'px';
-      wheelEntry.style.width = rect.height + 'px';
-      wheelEntry.style.minWidth = rect.height + 'px';
-      wheelEntry.firstElementChild.width = Math.max(16, Math.round(rect.height * .72));
-      wheelEntry.firstElementChild.height = Math.max(16, Math.round(rect.height * .72));
+      wheelEntry.style.height = height + 'px';
+      wheelEntry.style.width = height + 'px';
+      wheelEntry.style.minWidth = height + 'px';
+      wheelEntry.firstElementChild.width = Math.max(16, Math.round(height * .72));
+      wheelEntry.firstElementChild.height = Math.max(16, Math.round(height * .72));
       button.before(wheelEntry);
     }
     if (wheelEntry.nextElementSibling !== button) button.before(wheelEntry);
@@ -2847,6 +3164,7 @@
   function disposeWheel() {
     if (wheelRoomStatusTimer) clearTimeout(wheelRoomStatusTimer);
     wheelRoomStatusTimer = null;
+    wheelPendingEmotionLoad = null;
     if (document === panelDocument) { const view = panelDocument.getElementById('bilivex-wheel-window'); if (view) view.remove(); const style = panelDocument.getElementById('bilivex-wheel-window-style'); if (style) style.remove(); }
     stopWheel('页面已离开', true);
     clearWheelEntry(); wheelOpener = null;
@@ -3135,12 +3453,16 @@
         '.bilivex-float-actions, .bilivex-float-plus-btn, .bilivex-float-favorite-btn'
       ))) return;
       if (node.tagName === 'IMG') {
-        const name = resolveEmojiNameFromImg(node);
+        const resource = pipEmojiUrl(nativeEmoticonImage(node));
+        const unique = roomEmoticonUnique(node.getAttribute('data-emoticon-unique') ||
+          node.closest('[data-emoticon-unique]')?.getAttribute('data-emoticon-unique'));
+        const isSpecial = resource.includes('/bfs/garb/') || unique && !unique.startsWith('emoji_');
+        const name = isSpecial ? '' : resolveEmojiNameFromImg(node);
         if (name) {
           parts.push({ type: 'emoji', value: '[' + name + ']' });
         } else {
-          const hash = emojiHashFromSrc(node.getAttribute('src') || node.src);
-          if (hash) parts.push({ type: 'emoji-special', value: hash, hash });
+          const hash = emojiHashFromSrc(resource);
+          if (hash || unique) parts.push({ type: 'emoji-special', hash, unique });
         }
         return;
       }
@@ -3151,7 +3473,8 @@
     const normalParts = parts.filter((part) => part.type !== 'emoji-special');
     if (specialParts.length && normalParts.length) return { type: 'mixed-special', text: '' };
     if (specialParts.length === 1) {
-      return { type: 'emoji-special', text: specialParts[0].hash, hash: specialParts[0].hash };
+      const { hash, unique } = specialParts[0];
+      return { type: 'emoji-special', text: hash || unique, hash, ...(unique ? { unique } : {}) };
     }
     if (specialParts.length > 1) return { type: 'mixed-special', text: '' };
     const text = normalParts.map((part) => part.value).join('').replace(/\s+/g, ' ').trim();
@@ -4131,7 +4454,7 @@
     const onClick = (event) => {
       if (!roomRuntimeCurrent()) return;
       const ta = findChatInput();
-      const target = event.target && event.target.closest ? event.target.closest('button, [role="button"]') : null;
+      const target = event.target?.closest?.('button, [role="button"], ' + CHAT_SEND_WRAPPER_SELECTOR);
       if (ta && isEnabledChatSendButton(target, ta)) appendTailForManualSend(ta);
     };
     ctl.addEventListener('click', onClick, true);
@@ -4793,12 +5116,15 @@
       stopAreas();
       try {
       if (!suspended && room) {
+        const observedAreas = new Set();
         for (const [key, selector] of Object.entries(PURIFY_AREAS)) {
           if (!enabled(key)) continue;
-          const nodes = [...document.querySelectorAll(selector)].filter(purifySafeArea);
+          const candidates = [...document.querySelectorAll(selector)];
+          candidates.forEach(node => observedAreas.add(node));
+          const nodes = candidates.filter(purifySafeArea);
           nodes.forEach(node => node.setAttribute(attr, key)); areas.set(key, nodes);
         }
-        const roots = new Set([...areas.values()].flat().map(n => n.parentElement).filter(Boolean));
+        const roots = new Set([...observedAreas].map(n => n.parentElement).filter(Boolean));
         if (roots.size) {
           areaObserver = new MutationObserver(() => {
             try {
@@ -4808,7 +5134,8 @@
             } catch (e) { failAreas(); }
           });
           roots.forEach(root => areaObserver.observe(root, { childList: true }));
-          [...areas.values()].flat().forEach(node => areaObserver.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] }));
+          // 有原生控件的区域仍需监听，控件移除时才能重新判断是否可隐藏。
+          observedAreas.forEach(node => areaObserver.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] }));
         }
       }
       } catch (e) { failAreas(); }
@@ -5705,6 +6032,7 @@
     if (toggle) { toggle.setAttribute('aria-label', fixedEntry() ? '关闭 BiLivex 菜单' : (cfg.panelCollapsed ? '展开 BiLivex' : '收起 BiLivex') + (running ? '，独轮车运行中' : '')); toggle.setAttribute('aria-expanded', String(fixedEntry() ? sharedRuntime.entryController.open : !cfg.panelCollapsed)); }
     panel.querySelectorAll('[data-entry-status]').forEach(node => { node.textContent = entryPreference().error || sharedRuntime.entryController?.status || '当前使用悬浮入口'; });
     panel.querySelectorAll('[data-quality-status]').forEach(node => { const message = qualityMessage(); if (node.textContent !== message) node.textContent = message; });
+    refreshP2PPanel(panel);
     panel.querySelectorAll('[data-purify-status]').forEach(node => { node.textContent = purifyStatus(node.dataset.purifyStatus); });
     panel.querySelectorAll('[data-bilivex-setting] input').forEach(node => { if (!node.disabled) node.checked = cfg[node.closest('[data-bilivex-setting]').dataset.bilivexSetting] === true; });
     panel.querySelectorAll('[data-quick-setting]').forEach(node => { if (!node.disabled) node.checked = cfg[node.dataset.quickSetting] === true; });
@@ -5833,6 +6161,15 @@
       const [key, label] = map[panelUi.detail];
       if (key === 'blockP2PUpload') content.appendChild(panelElement('p', '修改此设置会重载播放器，请先保存页面草稿。'));
       panelToggle(content, label, cfg[key], value => savePanelConfig({ [key]: value }), key);
+      if (key === 'blockP2PUpload') {
+        const status = panelElement('p', '', 'blx-notice');
+        status.dataset.p2pStatus = '1'; status.setAttribute('role', 'status');
+        const restore = panelButton('恢复原生取流', () => reloadPlayerForP2P(false, 'restore'));
+        restore.dataset.p2pRestore = '1';
+        const retry = panelButton('在本房重新尝试', () => reloadPlayerForP2P(true, 'retry'));
+        retry.dataset.p2pRetry = '1';
+        content.append(status, restore, retry);
+      }
       if (key === 'autoHighestQuality') { const status = panelElement('p', qualityMessage(), 'blx-notice'); status.dataset.qualityStatus = '1'; content.appendChild(status); }
       if (key === 'tailEnabled') { const input = panelElement('input'); input.value = cfg.tailText; input.placeholder = '如：喵'; input.setAttribute('aria-label', '尾巴内容'); listenPanelNode(input, 'change', () => savePanelConfig({ tailText: input.value })); content.appendChild(input); }
     } else if (panelUi.detail === 'alerts') {
@@ -6595,8 +6932,8 @@
 
   function renderWheelPreview() {
     const view = panelDocument.querySelector('.bilivex-wheel-view');
-    if (!view) return;
-    const preview = view.querySelector('[data-wheel-preview]');
+    const preview = view?.querySelector('[data-wheel-preview]');
+    if (!preview) return;
     try {
       const snapshot = wheelSnapshot();
       view.dataset.valid = '1';
@@ -6622,11 +6959,11 @@
   }
 
   function renderWheelEmotions(editor) {
-    const room = currentWheelRoom();
-    const help = panelDocument.createElement('div'); help.className = 'wheel-help'; help.innerHTML = '<strong>循环发送表情</strong><span>从当前直播间的 B 站表情面板选择，开车后按选择顺序循环。房间专属表情只保存在这个房间。</span>'; editor.appendChild(help);
+    let room = currentWheelRoom();
+    const help = panelDocument.createElement('div'); help.className = 'wheel-help'; help.innerHTML = '<strong>循环发送表情</strong><span>从当前直播间的 B 站表情目录选择，开车后通过原生面板按选择顺序循环。房间专属表情只保存在这个房间。</span>'; editor.appendChild(help);
     const toolbar = panelDocument.createElement('div'); toolbar.className = 'wheel-emotion-tools'; editor.appendChild(toolbar);
-    const status = panelDocument.createElement('span'); status.textContent = room ? '正在读取房间表情…' : '暂无法确定当前直播间'; toolbar.appendChild(status);
-    const refresh = favoriteButton('刷新表情', 'secondary', load); refresh.disabled = !room; toolbar.appendChild(refresh);
+    const status = panelDocument.createElement('span'); status.textContent = room ? '正在读取房间表情…' : '正在等待房间信息…'; toolbar.appendChild(status);
+    const refresh = favoriteButton('刷新表情', 'secondary', load); toolbar.appendChild(refresh);
     const list = panelDocument.createElement('div'); list.className = 'wheel-emotion-list'; list.setAttribute('aria-label', '可选表情'); editor.appendChild(list);
 
     function render(items, message) {
@@ -6677,21 +7014,31 @@
     }
 
     async function load() {
-      if (!room || refresh.disabled) return;
+      if (refresh.disabled) return;
+      if (!room) {
+        room = currentWheelRoom();
+        if (!room) return;
+        wheelPendingEmotionLoad = null;
+        const subtitle = editor.closest('.bilivex-wheel-view')?.querySelector('.wheel-heading small');
+        if (subtitle) subtitle.textContent = '房间 ' + room;
+      }
       refresh.disabled = true; status.textContent = '正在读取房间表情…';
       try {
-        const result = await discoverNativeEmoticons();
+        const loading = discoverNativeEmoticons();
+        renderWheelPreview();
+        const result = await loading;
         if (result.room !== room) throw new Error('直播间已变化，请重新打开独轮车');
-        wheelEmotionCatalog.set(room, result.items); render(result.items); renderWheelPreview();
+        render(result.items); renderWheelPreview();
       } catch (error) {
-        if (editor.isConnected) { wheelEmotionCatalog.set(room, []); render([], error.message); renderWheelPreview(); }
+        if (editor.isConnected) { render([], error.message); renderWheelPreview(); }
       } finally {
         if (editor.isConnected) refresh.disabled = false;
       }
     }
 
-    const cached = wheelEmotionCatalog.get(room);
-    if (cached) render(cached); else if (room) load(); else render([]);
+    const cached = roomEmoticonCache(wheelEmoticonDocument())?.wheel;
+    // 短号首次进入时等待原生房号，复用控件就绪检查补载目录。
+    if (cached) render(cached); else if (room) load(); else wheelPendingEmotionLoad = load;
     const rhythm = panelDocument.createElement('div'); rhythm.className = 'wheel-rhythm'; editor.appendChild(rhythm);
     wheelField(rhythm, '间隔秒数', wheelConfig.emotion.intervalMinSec, value => { wheelConfig.emotion.intervalMinSec = value; });
     wheelField(rhythm, '运行时限（秒，0 为不限时）', wheelConfig.emotion.timeLimitSec, value => { wheelConfig.emotion.timeLimitSec = value; });
@@ -6800,6 +7147,7 @@
   function closeWheelWindow(restoreFocus = true) {
     if (wheelRoomStatusTimer) clearTimeout(wheelRoomStatusTimer);
     wheelRoomStatusTimer = null;
+    wheelPendingEmotionLoad = null;
     const view = panelDocument.getElementById('bilivex-wheel-window'); if (view) view.hidden = true;
     const candidates = [wheelOpener, wheelEntry, getPanelDocument().querySelector('[data-panel-feature="wheel"]'), getPanelDocument().querySelector('[data-bilivex-entry], [data-panel-toggle]')];
     const entry = candidates.find(node => {
@@ -6856,6 +7204,7 @@
     if (!roomRuntimeCurrent()) return;
     if (sourceDocument && !wheelRelease) wheelChatDocument = sourceDocument;
     if (document !== panelDocument) { if (sharedRuntime.openWheelPanel) sharedRuntime.openWheelPanel(source, sourceDocument); return; }
+    wheelPendingEmotionLoad = null;
     const previousView = panelDocument.getElementById('bilivex-wheel-window');
     if (!previousView || previousView.hidden) {
       let active = (sourceDocument || getPanelDocument()).activeElement;
@@ -7142,7 +7491,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return '3.3.4';
+    return '3.3.5';
   }
 
   function compareVersions(a, b) {
@@ -7210,10 +7559,12 @@
       } catch (e) {}
     }
     const controller = new window.AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
     fetch(UPDATE_CHECK_URL, { cache: 'no-store', signal: controller.signal })
       .then((res) => res.text())
       .then(parse)
-      .catch(() => done(null));
+      .catch(() => done(null))
+      .finally(() => window.clearTimeout(timer));
     return controller;
   }
 
@@ -7423,17 +7774,22 @@
       const version = view.getUint16(offset + 6), op = view.getUint32(offset + 8);
       if (length < header || header < 16 || offset + length > bytes.length) return;
       const body = bytes.slice(offset + header, offset + length);
-      if (version === 2 && op === 5) {
-        const stream = new Blob([body]).stream().pipeThrough(new window.DecompressionStream('deflate'));
-        const reader = stream.getReader(); const parts = []; let size = 0;
+      if ((version === 2 || version === 3) && op === 5) {
+        let reader;
+        const parts = []; let size = 0;
         try {
+          const stream = new Blob([body]).stream().pipeThrough(new window.DecompressionStream(version === 3 ? 'brotli' : 'deflate'));
+          reader = stream.getReader();
           for (;;) { const part = await reader.read(); if (part.done) break; size += part.value.length;
             if (size > 2 * 1024 * 1024 || !current()) { await reader.cancel(); return; } parts.push(part.value); }
           const all = new Uint8Array(size); let at = 0; for (const part of parts) { all.set(part, at); at += part.length; }
           await readMediaPackets(all.buffer, receive, current, depth + 1);
-        } finally { reader.releaseLock(); }
+        } catch (error) { /* 单个损坏的压缩包不影响本次接收中的其他包。 */ }
+        finally { reader?.releaseLock(); }
       } else if ((op === 5 || op === 8) && version <= 1) {
-        try { const data = JSON.parse(new window.TextDecoder().decode(body)); receive(op === 8 ? { cmd: '__BILIVEX_AUTH__', data } : data); } catch (e) { /* 未知消息不影响其他弹幕 */ }
+        let data;
+        try { data = JSON.parse(new window.TextDecoder().decode(body)); } catch (e) { /* 未知消息不影响其他弹幕 */ }
+        if (data && current()) receive(data, op);
       }
       offset += length;
     }
@@ -7502,6 +7858,28 @@
     return sharedRuntime.mediaController || (sharedRuntime.mediaController = createMediaController());
   }
 
+  const PIP_DANMAKU_KEY = 'bilivex_pip_danmaku_v1';
+  const PIP_DANMAKU_FIELDS = [
+    { key: 'fontSize', label: '字号', values: [16, 20, 24, 28], fallback: 20, unit: ' 像素' },
+    { key: 'opacity', label: '透明度', values: [30, 40, 50, 60, 70, 80, 90, 100], fallback: 100, unit: '%' },
+    { key: 'speed', label: '弹幕速度', values: [0.75, 1, 1.25, 1.5], fallback: 1, unit: ' 倍' },
+    { key: 'area', label: '显示区域', values: [25, 50, 75, 100], fallback: 100, unit: '%' },
+  ];
+
+  function normalizePipDanmaku(raw) {
+    let saved = {}, error = '';
+    if (raw != null && raw !== '') {
+      try {
+        const value = JSON.parse(raw);
+        if (value?.schemaVersion !== 1 || Array.isArray(value)) throw new Error('弹幕设置版本无法识别，已保留原配置');
+        saved = value;
+      } catch (cause) { error = cause instanceof SyntaxError ? '弹幕设置无法读取，已保留原配置' : cause.message; }
+    }
+    const value = { schemaVersion: 1 };
+    PIP_DANMAKU_FIELDS.forEach(({ key, values, fallback }) => { value[key] = values.includes(saved[key]) ? saved[key] : fallback; });
+    return { value, error };
+  }
+
   function createMediaController() {
     const state = { mode: 'idle', message: '未启用', session: null, generation: 0, recovery: null, route: 'capture' };
     let cachedRecovery = null, restoreTask = null;
@@ -7521,13 +7899,13 @@
       const timer = panelWindow.setTimeout(() => { s.timers.delete(timer); if (state.session === s && !s.abort.signal.aborted) callback(); }, delay);
       s.timers.add(timer); return timer;
     };
-    const wait = (s, condition, duration, failure, start) => new Promise((resolve, reject) => {
+    const wait = (s, condition, duration, failure, start, signal = s.abort.signal) => new Promise((resolve, reject) => {
       const end = Date.now() + duration;
       let settled = false, started = !start, poll = null;
       const finish = error => {
         if (settled) return; settled = true;
         if (poll !== null) { panelWindow.clearTimeout(poll); s.timers.delete(poll); }
-        s.abort.signal.removeEventListener('abort', cancel);
+        signal.removeEventListener('abort', cancel);
         if (error) reject(error); else resolve();
       };
       const cancel = () => finish(new Error('任务已取消'));
@@ -7535,13 +7913,13 @@
       const check = () => {
         if (settled) return;
         try {
-          if (!live(s)) { finish(new Error('来源已变化')); return; }
+          if (signal.aborted || !live(s)) { finish(new Error('来源已变化')); return; }
           if (started && condition()) { finish(); return; }
           if (Date.now() >= end) { finish(new Error(failure)); return; }
           poll = later(s, check, 100);
         } catch (error) { fail(error); }
       };
-      s.abort.signal.addEventListener('abort', cancel, { once: true });
+      signal.addEventListener('abort', cancel, { once: true });
       // 原生方法返回的 Promise 与媒体就绪检查共用期限和取消边界。
       if (start && live(s)) {
         try { Promise.resolve(start()).then(() => { started = true; }, fail); }
@@ -7549,13 +7927,16 @@
       }
       check();
     });
-    const json = async (s, url) => {
-      const request = new panelWindow.AbortController(); const cancel = () => request.abort();
-      s.abort.signal.addEventListener('abort', cancel, { once: true });
-      const timer = panelWindow.setTimeout(cancel, 8000);
-      try { const response = await panelWindow.fetch(url, { credentials: 'include', signal: request.signal });
+    const json = async (s, url, signal = s.abort.signal) => {
+      const request = new panelWindow.AbortController();
+      const timer = panelWindow.setTimeout(() => request.abort(), 8000);
+      const cancel = () => { panelWindow.clearTimeout(timer); request.abort(); };
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        if (signal.aborted) throw new Error('任务已取消');
+        const response = await panelWindow.fetch(url, { credentials: 'include', signal: request.signal });
         if (!response.ok) throw new Error('请求失败：' + response.status); return await response.json();
-      } finally { panelWindow.clearTimeout(timer); s.abort.signal.removeEventListener('abort', cancel); }
+      } finally { panelWindow.clearTimeout(timer); signal.removeEventListener('abort', cancel); }
     };
     const begin = (kind, source) => {
       cachedRecovery = null; cancelRestore();
@@ -7579,12 +7960,12 @@
       }, true));
       return s;
     };
-    const resolveRoom = async s => {
+    const resolveRoom = async (s, signal = s.abort.signal) => {
       if (s.apiRoom) return s.apiRoom;
-      const response = await json(s, 'https://api.live.bilibili.com/room/v1/Room/room_init?id=' + s.source.room);
+      const response = await json(s, 'https://api.live.bilibili.com/room/v1/Room/room_init?id=' + s.source.room, signal);
       const id = Number(response?.data?.room_id);
       if (response?.code !== 0 || response.data.live_status !== 1 || !Number.isSafeInteger(id) || id <= 0) throw new Error('当前房间不是可用的直播');
-      if (!live(s)) throw new Error('直播间已变化');
+      if (signal.aborted || !live(s)) throw new Error('直播间已变化');
       s.apiRoom = String(id); return s.apiRoom;
     };
 
@@ -7682,7 +8063,7 @@
       s.actions.forEach(action => action.abort()); s.actions.clear();
       s.cleanups.splice(0).forEach(cleanup => { try { cleanup(); } catch (e) {} });
       s.timers.forEach(timer => panelWindow.clearTimeout(timer)); s.timers.clear();
-      s.socket?.close(); s.releaseHover?.();
+      s.messageConnection?.close(); s.releaseHover?.();
       for (const method of ['pause', 'unload', 'detachMediaElement', 'destroy']) {
         try { s.audioPlayer?.[method](); } catch (e) { /* 一个步骤失败仍继续释放其他资源 */ }
       }
@@ -7702,70 +8083,166 @@
       } catch (e) { if (state.generation !== generation) return; state.mode = s.source.current() ? 'recovery-needed' : 'idle'; state.recovery = state.mode === 'recovery-needed' ? s : null; update(e.message); }
     }
 
-    async function connectMessages(s, receive) {
-      const apiRoom = await resolveRoom(s);
-      // 优先复用该来源页面正常取得的 WBI 签名请求，不拦截网络，也不导出签名和令牌。
-      const observedRequest = () => {
-        const entries = [...new Set([s.source.window, panelWindow])].flatMap(view => {
-          try { return view.performance.getEntriesByType('resource'); } catch (e) { return []; }
-        });
-        for (let i = entries.length - 1; i >= 0; i--) {
-          try { const url = new URL(entries[i].name);
-            if (url.protocol === 'https:' && url.hostname === 'api.live.bilibili.com' &&
-              url.pathname === '/xlive/web-room/v1/index/getDanmuInfo' &&
-              url.searchParams.get('id') === apiRoom && url.searchParams.has('w_rid')) { s.source.messageRequestUrl = url.href; return url.href; }
-          } catch (e) { /* 无关资源跳过 */ }
-        }
-        return s.source.messageRequestUrl || '';
+    async function connectMessages(s) {
+      if (!live(s) || state.mode !== 'pip-active' || s.messageConnection) return;
+      const abort = new panelWindow.AbortController();
+      const maxRetries = 3;
+      let releaseSocket = null, retryTimer = null, retries = 0;
+      const task = { close() {
+        if (s.messageConnection === task) s.messageConnection = null;
+        abort.abort();
+        panelWindow.clearTimeout(retryTimer);
+        releaseSocket?.();
+        releaseSocket = null;
+        s.queue.length = 0;
+      } };
+      s.messageConnection = task;
+      const current = () => live(s) && s.messageConnection === task && !abort.signal.aborted;
+      const unavailable = detail => {
+        if (!current()) return;
+        task.close();
+        s.updateMessages('弹幕暂不可用', detail);
       };
-      let requestUrl = observedRequest();
-      let data = await json(s, requestUrl || 'https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=' + apiRoom + '&type=0');
-      if (data?.code !== 0 && !requestUrl) {
-        await wait(s, () => !!observedRequest(), 3000, '原页弹幕连接信息未就绪，请稍后重试');
-        requestUrl = observedRequest(); data = await json(s, requestUrl);
+      s.updateMessages('正在连接弹幕');
+      try {
+        const apiRoom = await resolveRoom(s, abort.signal);
+        if (!current()) return;
+        const roomIds = new Set([apiRoom, s.source.room]);
+        // 复用浏览器已观察到的本房签名。活动页同源分帧时，额外文档须能确认房间归属。
+        const observedRequest = (excluded = '') => {
+          const docs = new Set([s.source.document, ...liveUiDocuments().filter(doc => roomIds.has(canonicalRoom(doc)))]);
+          let newest = null;
+          for (const doc of docs) {
+            try {
+              const clock = doc.defaultView.performance;
+              for (const entry of clock.getEntriesByType('resource').slice(-768).reverse()) {
+                let url;
+                try { url = new URL(entry.name); }
+                catch (error) { continue; /* 单条无效资源不能遮住此前的本房签名。 */ }
+                if (url.href === excluded || url.origin !== 'https://api.live.bilibili.com' || url.username || url.password ||
+                  url.pathname !== '/xlive/web-room/v1/index/getDanmuInfo' || !roomIds.has(url.searchParams.get('id')) ||
+                  !url.searchParams.get('w_rid')) continue;
+                const time = (clock.timeOrigin || 0) + (entry.startTime || 0);
+                if (!newest || time > newest.time) newest = { href: url.href, time };
+              }
+            } catch (e) { /* 无法读取的文档不参与查找。 */ }
+          }
+          return newest?.href || '';
+        };
+        const connectionInfo = async url => {
+          const response = await json(s, url, abort.signal).catch(() => null);
+          const data = response?.code === 0 ? response.data : null;
+          if (!Array.isArray(data?.host_list) || typeof data.token !== 'string' || !data.token || data.token.length > 4096) return null;
+          const endpoints = new Set();
+          // 只使用该房间响应明确给出的 WSS 节点和端口，重复地址共用同一次尝试。
+          for (const item of data.host_list) {
+            const host = item?.host, rawPort = item?.wss_port;
+            if (typeof host !== 'string' || host.length > 253 || !/^(?:[a-z0-9-]+\.)*chat\.bilibili\.com$/i.test(host)) continue;
+            if (typeof rawPort !== 'number' && (typeof rawPort !== 'string' || !/^\d{1,5}$/.test(rawPort))) continue;
+            const port = Number(rawPort);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+            endpoints.add('wss://' + host.toLowerCase() + ':' + port + '/sub');
+            if (endpoints.size > maxRetries) break;
+          }
+          return endpoints.size ? { endpoints: [...endpoints], token: data.token } : null;
+        };
+        const firstUrl = observedRequest();
+        let info = await connectionInfo(firstUrl || 'https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=' + apiRoom + '&type=0');
+        if (!current()) return;
+        if (!info) {
+          let nextUrl = '';
+          await wait(s, () => !!(nextUrl = observedRequest(firstUrl)), 3000, '原页弹幕连接信息未就绪', undefined, abort.signal);
+          info = await connectionInfo(nextUrl);
+        }
+        if (!current()) return;
+        if (!info) { unavailable('当前房间弹幕连接信息已失效'); return; }
+        const account = await json(s, 'https://api.bilibili.com/x/web-interface/nav', abort.signal);
+        const uid = Number(account?.data?.mid || 0);
+        if (!current()) return;
+        if (account?.code !== 0 || !Number.isSafeInteger(uid) || uid < 0) { unavailable('无法核对当前弹幕连接账号'); return; }
+        const buvid = (s.source.document.cookie.match(/(?:^|;\s*)buvid3=([^;]+)/) || [])[1] || '';
+        let protover = 0;
+        try { new window.DecompressionStream('deflate'); protover = 2; } catch (e) { /* 保留未压缩协议。 */ }
+        try { new window.DecompressionStream('brotli'); protover = 3; } catch (e) { /* 继续使用已确认的协议。 */ }
+        const retry = () => {
+          if (!current()) return;
+          if (retries >= maxRetries) { unavailable('弹幕连接已断开，自动重连结束'); return; }
+          retries += 1;
+          s.updateMessages('正在重连弹幕');
+          retryTimer = panelWindow.setTimeout(open, 1000 * retries);
+        };
+        const open = () => {
+          if (!current()) return;
+          retryTimer = null;
+          let ws;
+          // 在已确认的播放器来源窗口创建连接，使握手沿用其文档的安全上下文。
+          try { ws = new s.source.window.WebSocket(info.endpoints[retries % info.endpoints.length]); }
+          catch (error) { retry(); return; }
+          ws.binaryType = 'arraybuffer';
+          let authenticated = false, reading = false, heartbeat = null;
+          const packets = [];
+          const active = () => current() && releaseSocket === closeSocket;
+          const closeSocket = () => {
+            packets.length = 0;
+            panelWindow.clearTimeout(authDeadline);
+            panelWindow.clearTimeout(heartbeat);
+            ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+            try { ws.close(); } catch (e) { /* 连接已经关闭。 */ }
+          };
+          const disconnected = () => {
+            if (!active()) return;
+            releaseSocket = null;
+            closeSocket();
+            s.queue.length = 0;
+            retry();
+          };
+          releaseSocket = closeSocket;
+          const authDeadline = panelWindow.setTimeout(disconnected, 8000);
+          const send = (op, data) => {
+            try { ws.send(mediaPacket(op, data)); return true; }
+            catch (error) { disconnected(); return false; }
+          };
+          const beat = () => {
+            if (active() && ws.readyState === 1 && send(2)) heartbeat = panelWindow.setTimeout(beat, 30000);
+          };
+          const readNext = async () => {
+            if (reading) return;
+            reading = true;
+            try {
+              while (packets.length && active()) {
+                await readMediaPackets(packets.shift(), (message, op) => {
+                  if (op === 8 && !authenticated) {
+                    if (message.code !== 0) { unavailable('当前房间弹幕连接未获允许'); return; }
+                    authenticated = true;
+                    panelWindow.clearTimeout(authDeadline);
+                    s.updateMessages('弹幕已连接');
+                  } else if (op === 5 && authenticated) s.receive(message);
+                }, active);
+              }
+            } catch (error) { /* 损坏的数据不影响视频或之后收到的数据。 */ }
+            finally { reading = false; }
+          };
+          ws.onopen = () => {
+            if (!active()) return;
+            let decodedBuvid = buvid;
+            try { decodedBuvid = decodeURIComponent(buvid); } catch (e) { /* 保留原始值。 */ }
+            if (send(7, { uid, roomid: Number(apiRoom), protover, buvid: decodedBuvid,
+              support_ack: false, queue_uuid: '', scene: 'room', platform: 'web', type: 2, key: info.token })) {
+              heartbeat = panelWindow.setTimeout(beat, 30000);
+            }
+          };
+          ws.onmessage = event => {
+            if (active() && event.data?.byteLength <= 2 * 1024 * 1024 && packets.length < 8) {
+              packets.push(event.data);
+              readNext();
+            }
+          };
+          ws.onerror = ws.onclose = disconnected;
+        };
+        open();
+      } catch (error) {
+        unavailable('未能取得当前房间的弹幕连接信息');
       }
-      if (!live(s)) return;
-      const host = data?.code === 0 && data.data?.host_list?.find(h => /(^|\.)chat\.bilibili\.com$/.test(h.host));
-      if (!host || !data.data.token) throw new Error('当前房间弹幕连接信息已失效，请刷新原页后重试');
-      const account = await json(s, 'https://api.bilibili.com/x/web-interface/nav');
-      const uid = Number(account?.data?.mid || 0);
-      if (account?.code !== 0 || !Number.isSafeInteger(uid) || uid < 0) throw new Error('无法核对当前弹幕连接账号');
-      const buvid = decodeURIComponent((s.source.document.cookie.match(/(?:^|;\s*)buvid3=([^;]+)/) || [])[1] || '');
-      if (!live(s)) return;
-      let retries = 0;
-      const open = () => {
-        if (!live(s)) return;
-        const ws = new panelWindow.WebSocket('wss://' + host.host + ':' + (host.wss_port || 443) + '/sub');
-        s.socket = ws; s.messageReady = false; ws.binaryType = 'arraybuffer'; let heartbeat;
-        const packets = []; let reading = false;
-        const readNext = async () => {
-          if (reading) return; reading = true;
-          try { while (packets.length && live(s) && s.socket === ws) {
-            await readMediaPackets(packets.shift(), message => {
-              if (message.cmd === '__BILIVEX_AUTH__') { if (message.data?.code === 0) s.messageReady = true; else stop('当前房间弹幕连接未获允许'); }
-              else receive(message);
-            }, () => live(s) && s.socket === ws);
-          } } catch (e) { if (live(s)) update('弹幕消息解析失败'); }
-          finally { reading = false; }
-        };
-        ws.onopen = () => {
-          if (!live(s)) { ws.close(); return; }
-          ws.send(mediaPacket(7, { uid, roomid: Number(apiRoom), protover: 2, buvid,
-            support_ack: false, queue_uuid: '', scene: 'room', platform: 'web', type: 2, key: data.data.token }));
-          const beat = () => { if (live(s) && ws.readyState === 1) { ws.send(mediaPacket(2)); heartbeat = later(s, beat, 30000); } };
-          heartbeat = later(s, beat, 30000);
-        };
-        ws.onmessage = event => { if (live(s) && event.data?.byteLength <= 2 * 1024 * 1024 && packets.length < 8) { packets.push(event.data); readNext(); } };
-        ws.onerror = () => ws.close();
-        ws.onclose = () => {
-          packets.length = 0;
-          if (heartbeat) { panelWindow.clearTimeout(heartbeat); s.timers.delete(heartbeat); }
-          if (!live(s)) return;
-          if (++retries <= 3) later(s, open, 1000 * retries);
-          else stop('弹幕连接已中断，画中画已退出');
-        };
-      }; open();
-      await wait(s, () => s.messageReady, 8000, '弹幕连接未能就绪');
     }
 
     function buildPip(s) {
@@ -7773,14 +8250,16 @@
       doc.title = 'BiLivex · 弹幕画中画';
       const style = doc.createElement('style');
       // 搬移视频可能自带原生层级；仅在小窗中约束其叠放，归还时保留原样式。
-      style.textContent = `html,body{margin:0;height:100%;background:#111;color:#fff;font:14px system-ui}
+      style.textContent = `html{color-scheme:var(--blx-scheme)}html,body{margin:0;height:100%;background:#111;color:#fff;font:14px system-ui}
         body{position:relative;overflow:hidden}button,select{font:inherit;border:0;border-radius:8px;padding:5px 9px;cursor:pointer;background:var(--blx-surface);color:var(--blx-text)}
-        button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--blx-accent)}
+        button:disabled,select:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--blx-accent)}
         #stage{position:relative;height:100%;overflow:hidden}video{width:100%;height:100%;object-fit:contain}
         #stage>video{z-index:0!important}#dm,#resident{position:absolute;inset:0;z-index:1;overflow:hidden;pointer-events:none}.dm{position:absolute;white-space:nowrap;font-size:20px;font-weight:600;text-shadow:1px 1px 3px #000;pointer-events:none}.dm img{height:32px;vertical-align:middle}
         #actions{position:fixed;display:flex;gap:4px;padding:4px;border-radius:10px;background:var(--blx-bg);color:var(--blx-text);z-index:4}#actions button{min-height:30px}#plus{background:var(--blx-solid);color:#fff}
-        #bar{position:absolute;bottom:0;left:0;right:0;display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding:7px;background:var(--blx-bg);color:var(--blx-text);z-index:6;opacity:0;visibility:hidden;transform:translateY(100%);pointer-events:none;transition:opacity .2s ease,transform .2s ease,visibility 0s linear .2s}
+        #bar{position:absolute;bottom:0;left:0;right:0;display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding:7px;box-sizing:border-box;max-height:65%;overflow:auto;background:var(--blx-bg);color:var(--blx-text);z-index:6;opacity:0;visibility:hidden;transform:translateY(100%);pointer-events:none;transition:opacity .2s ease,transform .2s ease,visibility 0s linear .2s}
         #bar[data-visible="1"]{opacity:1;visibility:visible;transform:translateY(0);pointer-events:auto;transition-delay:0s}#volume{width:80px}
+        #dm-settings{order:1;flex:1 0 100%;display:flex;flex-wrap:wrap;gap:8px;align-items:center;border-top:1px solid var(--blx-edge);padding:6px 0 2px}
+        #dm-settings[hidden]{display:none}#dm-settings label{display:flex;align-items:center;gap:4px}#dm-settings-status:not(:empty){flex:1 0 100%;color:var(--blx-error);overflow-wrap:anywhere}
         #notice{position:absolute;bottom:8px;left:8px;right:8px;display:flex;align-items:center;gap:8px;pointer-events:none;background:var(--blx-bg);color:var(--blx-text);border-radius:6px;padding:6px;z-index:5;font-size:12px}
         #notice[hidden]{display:none}#notice-text{flex:1;min-width:0;overflow-wrap:anywhere}#notice-close{flex:none;min-width:28px;min-height:28px;padding:2px 6px;pointer-events:auto}
         @media(prefers-reduced-motion:reduce){#bar{transition:none}}`;
@@ -7789,10 +8268,33 @@
       doc.body.innerHTML = '<main id="stage" tabindex="-1"><video muted playsinline></video><div id="dm"></div><div id="resident"></div></main><nav id="bar" aria-label="画中画控制"><button id="play">暂停</button><button id="mute">静音</button><input id="volume" type="range" min="0" max="1" step="0.05" aria-label="音量"><button id="dm-toggle">隐藏弹幕</button></nav><aside id="notice" hidden><span id="notice-text" role="status" aria-live="polite"></span><button id="notice-close" type="button" aria-label="关闭提示" title="关闭提示">×</button></aside>';
       const stage = doc.getElementById('stage'), layer = doc.getElementById('dm'), resident = doc.getElementById('resident');
       const bar = doc.getElementById('bar'), tip = doc.getElementById('notice'), tipText = doc.getElementById('notice-text');
-      s.video = doc.querySelector('video'); s.records = new Set(); s.queue = []; s.tracksAt = []; s.danmakuVisible = true;
+      const messageStatus = doc.createElement('span'), messageRetry = doc.createElement('button');
+      messageStatus.id = 'message-status'; messageStatus.setAttribute('role', 'status');
+      messageRetry.id = 'message-retry'; messageRetry.type = 'button'; messageRetry.hidden = true;
+      messageRetry.textContent = '重连弹幕'; bar.append(messageStatus, messageRetry);
+      s.video = doc.querySelector('video'); s.records = new Set(); s.queue = []; s.danmakuVisible = true;
+      const settingsToggle = doc.createElement('button'), settings = doc.createElement('section');
+      settingsToggle.textContent = '弹幕设置'; settingsToggle.setAttribute('aria-expanded', 'false'); settingsToggle.setAttribute('aria-controls', 'dm-settings');
+      settings.id = 'dm-settings'; settings.hidden = true; settings.setAttribute('aria-label', '弹幕设置');
+      const settingsStatus = doc.createElement('span'); settingsStatus.id = 'dm-settings-status'; settingsStatus.setAttribute('role', 'status');
+      const defaults = doc.createElement('button'); defaults.textContent = '恢复默认';
+      const selectors = new Map();
+      for (const { key, label, values, unit } of PIP_DANMAKU_FIELDS) {
+        const field = doc.createElement('label'), select = doc.createElement('select');
+        field.textContent = label; select.setAttribute('aria-label', label);
+        for (const value of values) {
+          const option = doc.createElement('option'); option.value = String(value); option.textContent = value + unit; select.appendChild(option);
+        }
+        selectors.set(key, select); field.appendChild(select); settings.appendChild(field);
+      }
+      settings.append(defaults, settingsStatus); bar.append(settingsToggle, settings);
+      let danmaku = normalizePipDanmaku();
+      try { danmaku = normalizePipDanmaku(GM_getValue(PIP_DANMAKU_KEY)); }
+      catch (error) { danmaku.error = '弹幕设置无法读取，已使用默认值'; }
+      let savingDanmaku = false;
       let pointerInside = false, keyboardControls = false, noticeTimer = null, hover = null, leaveTimer = null;
       const syncBar = () => {
-        const visible = pointerInside || keyboardControls;
+        const visible = pointerInside || keyboardControls || !settings.hidden;
         bar.dataset.visible = visible ? '1' : '0';
         // 提示始终避让底栏，鼠标进入时不移动关闭按钮的点击目标。
         tip.style.bottom = (bar.getBoundingClientRect().height + 8) + 'px';
@@ -7816,6 +8318,14 @@
         noticeTimer = s.pip.setTimeout(() => { noticeTimer = null; if (live(s)) dismissNotice(); }, 5000);
       };
       s.notice = notice;
+      s.updateMessages = (message, detail = '') => {
+        const moveFocus = !detail && doc.activeElement === messageRetry;
+        messageStatus.textContent = message; messageStatus.title = detail;
+        messageRetry.hidden = !detail;
+        if (moveFocus) doc.getElementById('play').focus({ preventScroll: true });
+        syncBar();
+      };
+      watch(s, messageRetry, 'click', () => connectMessages(s));
       watch(s, doc.getElementById('notice-close'), 'click', dismissNotice);
       watch(s, doc.documentElement, 'pointerenter', () => { pointerInside = true; syncBar(); });
       watch(s, doc.documentElement, 'pointerleave', () => { pointerInside = false; syncBar(); });
@@ -7824,24 +8334,94 @@
       watch(s, doc, 'focusout', () => later(s, () => {
         if (!bar.contains(doc.activeElement) && !tip.contains(doc.activeElement)) { keyboardControls = false; syncBar(); }
       }, 0));
-      const contentRect = () => {
-        const rect = stage.getBoundingClientRect();
+      const contentRect = (rect = stage.getBoundingClientRect()) => {
         const area = mediaContentRect(rect, s.source.video.videoWidth || s.width, s.source.video.videoHeight || s.height);
         if (!area) return null;
         // 只裁去控件覆盖的区域，不用裁剪后的高度重新计算视频比例。
         if (bar.dataset.visible === '1') area.bottom = Math.min(area.bottom, rect.bottom - bar.getBoundingClientRect().height);
         if (!tip.hidden) area.bottom = Math.min(area.bottom, tip.getBoundingClientRect().top);
-        area.height = Math.max(0, area.bottom - area.top);
+        area.height = Math.max(0, area.bottom - area.top) * danmaku.value.area / 100;
+        area.bottom = area.top + area.height;
         return area.height > 0 ? area : null;
       };
-      const makeText = (node, record) => { if (record.image) { const image = doc.createElement('img'); image.src = record.image; image.alt = record.text; node.appendChild(image); } else node.textContent = record.text; };
+      const pendingImages = new Map();
+      const objectUrls = s.source.window.URL, clearImageTimer = s.pip.clearTimeout.bind(s.pip);
+      const stopImages = node => pendingImages.get(node)?.forEach(stopImage => stopImage());
+      s.cleanups.push(() => pendingImages.forEach((_, node) => stopImages(node)));
+      const appendImage = (node, part) => {
+        const image = doc.createElement('img'), owner = s.source.window;
+        image.alt = part.text;
+        image.width = 32; image.height = 32; image.style.objectFit = 'contain';
+        image.referrerPolicy = 'no-referrer';
+        const tasks = pendingImages.get(node) || new Set();
+        pendingImages.set(node, tasks);
+        let timer, controller, objectUrl = '', finished = false;
+        const active = () => !finished && live(s) && image.isConnected;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          image.onload = image.onerror = null;
+          tasks.delete(finish);
+          if (!tasks.size) pendingImages.delete(node);
+          clearImageTimer(timer);
+          controller?.abort();
+          if (objectUrl) objectUrls.revokeObjectURL(objectUrl);
+        };
+        const showText = () => {
+          if (active()) image.replaceWith(doc.createTextNode(part.text));
+          finish();
+        };
+        const loadFromOwner = async () => {
+          if (!active()) { finish(); return; }
+          if (controller) return;
+          clearImageTimer(timer);
+          timer = s.pip.setTimeout(showText, 3500);
+          try {
+            // 小窗直载可能长时间不结束。由当前播放文档读取已校验的资源，仅将本地对象地址交给小窗。
+            controller = new owner.AbortController();
+            const response = await owner.fetch(part.image, { mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: controller.signal });
+            if (!active()) { finish(); return; }
+            const type = response.headers.get('content-type')?.split(';')[0].trim();
+            const limit = 1024 * 1024;
+            if (!response.ok || !/^image\/(?:png|apng|jpeg|gif|webp|avif)$/i.test(type || '') ||
+                Number(response.headers.get('content-length')) > limit || !response.body) { showText(); return; }
+            const reader = response.body.getReader(), chunks = [];
+            let size = 0;
+            try {
+              while (active()) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                size += value.byteLength;
+                if (size > limit) { showText(); return; }
+                chunks.push(value);
+              }
+            } finally { reader.releaseLock(); }
+            if (!active()) { finish(); return; }
+            if (!size) { showText(); return; }
+            objectUrl = objectUrls.createObjectURL(new owner.Blob(chunks, { type }));
+            image.src = objectUrl;
+          } catch (error) { showText(); }
+        };
+        tasks.add(finish);
+        image.onload = finish;
+        image.onerror = () => { if (objectUrl) showText(); else void loadFromOwner(); };
+        timer = s.pip.setTimeout(loadFromOwner, 1200);
+        image.src = part.image;
+        node.appendChild(image);
+      };
+      const makeText = (node, record) => {
+        for (const part of record.parts) {
+          if (part.image) appendImage(node, part);
+          else node.append(part.text);
+        }
+      };
       const inside = (rect, point) => rect && point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom;
       const release = () => {
         if (leaveTimer) { panelWindow.clearTimeout(leaveTimer); s.timers.delete(leaveTimer); leaveTimer = null; }
         if (!hover) return;
         if (hover.expire) { panelWindow.clearTimeout(hover.expire); s.timers.delete(hover.expire); }
         if (hover.record.node.isConnected) hover.record.node.style.visibility = '';
-        hover.copy.remove(); hover.actions.remove(); hover = null;
+        stopImages(hover.copy); hover.copy.remove(); hover.actions.remove(); hover = null;
       };
       s.releaseHover = release;
       const reposition = () => {
@@ -7864,26 +8444,42 @@
         if (!computeFloatingVisibility(r, contentRect())) return;
         const copy = doc.createElement('div'); copy.className = 'dm'; makeText(copy, record);
         copy.style.cssText = 'position:fixed;left:' + r.left + 'px;top:' + r.top + 'px;color:' + record.color + ';pointer-events:none';
+        copy.style.fontSize = record.node.style.fontSize;
         resident.appendChild(copy); record.node.style.visibility = 'hidden';
         const actions = doc.createElement('div'); actions.id = 'actions'; actions.setAttribute('aria-label', '弹幕操作栏');
         const plus = doc.createElement('button'); plus.id = 'plus'; plus.textContent = '+1'; plus.setAttribute('aria-label', '发送这条弹幕 +1');
         plus.style.background = 'var(--blx-solid)';
         const favorite = doc.createElement('button'); favorite.textContent = '收藏';
-        plus.disabled = record.busy || !record.payload.text;
-        if (!record.payload.text) plus.title = '该内容暂不支持原生 +1';
+        const canSend = () => {
+          if (!record.payload.text) return false;
+          if (record.payload.type !== 'emoji-special') return true;
+          const owner = s.source.document;
+          const entry = matchRoomEmoticon(roomEmoticonCache(owner)?.official, record.payload);
+          return entry?.allowed !== false && (!!findEmoticonItem(owner, record.payload, entry) ||
+            !!entry?.allowed && !!nativeEmoticonButton(owner));
+        };
+        plus.disabled = record.busy || !canSend();
+        if (plus.disabled && !record.busy) plus.title = '该内容暂不支持原生 +1';
         favorite.disabled = record.payload.type === 'emoji-special' || !record.payload.text;
         actions.append(plus, favorite); doc.body.appendChild(actions);
         hover = { record, copy, actions }; reposition();
+        if (plus.disabled && !record.busy && record.payload.type === 'emoji-special' && nativeEmoticonButton(s.source.document)) {
+          const activeHover = hover;
+          void readRoomEmoticons(s.source.document).then(() => {
+            if (!live(s) || hover !== activeHover || !canSend()) return;
+            plus.disabled = false; plus.removeAttribute('title');
+          });
+        }
         hover.expire = later(s, () => { if (hover?.record === record) release(); }, 15000);
         plus.addEventListener('click', event => {
           event.preventDefault(); event.stopPropagation();
-          if (!live(s) || !s.source.config().floatDmPlus || record.busy || !record.payload.text) return;
+          if (!live(s) || !s.source.config().floatDmPlus || record.busy || !canSend()) return;
           const action = new panelWindow.AbortController(); s.actions.add(action); record.busy = true;
           const deadline = Date.now() + 8000;
           const timer = later(s, () => action.abort(), 8000);
           runPlusButtonAction(plus, () => s.source.send(record.payload, { signal: action.signal, roomId: s.source.room,
             ownerDocument: s.source.document, silent: true, keepFocus: true,
-            canContinue: () => live(s) && s.source.config().floatDmPlus && Date.now() < deadline })).then(result => {
+            canContinue: () => live(s) && s.danmakuVisible && s.source.config().floatDmPlus && canSend() && Date.now() < deadline })).then(result => {
             if (live(s)) notice(result.status === 'confirmed' ? '页面已观测到发送结果' : result.message || '未触发发送');
           }).finally(() => { record.busy = false; s.actions.delete(action); panelWindow.clearTimeout(timer); s.timers.delete(timer); });
         });
@@ -7921,8 +8517,76 @@
       watch(s, doc, 'pointerleave', release);
       watch(s, s.pip, 'blur', () => { pointerInside = false; keyboardControls = false; syncBar(); release(); });
       watch(s, s.pip, 'resize', () => { syncBar(); reposition(); });
-      watch(s, doc, 'keydown', event => { if (event.key === 'Escape') release(); });
-      doc.getElementById('dm-toggle').onclick = () => { s.danmakuVisible = !s.danmakuVisible; layer.hidden = !s.danmakuVisible; release(); doc.getElementById('dm-toggle').textContent = s.danmakuVisible ? '隐藏弹幕' : '显示弹幕'; };
+      const dmToggle = doc.getElementById('dm-toggle');
+      let pumpTimer = null;
+      const removeRecord = record => {
+        if (hover?.record === record) release();
+        stopImages(record.node);
+        record.animation.cancel(); record.node.remove(); s.records.delete(record);
+      };
+      const setDanmakuVisible = visible => {
+        s.danmakuVisible = visible;
+        layer.hidden = !visible;
+        dmToggle.textContent = visible ? '隐藏弹幕' : '显示弹幕';
+        if (!visible) {
+          if (pumpTimer !== null) { s.pip.clearTimeout(pumpTimer); pumpTimer = null; }
+          release(); s.records.forEach(removeRecord); s.queue.length = 0;
+          s.actions.forEach(action => action.abort());
+        }
+      };
+      const setSettingsOpen = open => {
+        const focused = settings.contains(doc.activeElement);
+        settings.hidden = !open; settingsToggle.setAttribute('aria-expanded', String(open));
+        if (!open && focused) settingsToggle.focus({ preventScroll: true });
+        syncBar();
+      };
+      const syncDanmakuSettings = () => {
+        for (const [key, select] of selectors) {
+          select.value = String(danmaku.value[key]); select.disabled = savingDanmaku || !!danmaku.error;
+        }
+        defaults.disabled = savingDanmaku || !!danmaku.error;
+        layer.style.opacity = resident.style.opacity = String(danmaku.value.opacity / 100);
+        settingsStatus.textContent = danmaku.error;
+      };
+      const saveDanmaku = async patch => {
+        if (savingDanmaku || danmaku.error || !live(s)) return;
+        const focused = doc.activeElement;
+        savingDanmaku = true; syncDanmakuSettings();
+        let failure = '';
+        try {
+          const value = await commitStoredConfig(PIP_DANMAKU_KEY, raw => {
+            if (!live(s)) throw new Error('画中画已关闭');
+            const stored = normalizePipDanmaku(raw);
+            if (stored.error) { danmaku.error = stored.error; throw new Error(stored.error); }
+            return patch ? { ...stored.value, ...patch } : normalizePipDanmaku().value;
+          });
+          if (!live(s)) return;
+          danmaku = { value, error: '' };
+          if (!patch) setDanmakuVisible(true);
+        } catch (error) { failure = '保存失败：' + error.message; }
+        finally {
+          savingDanmaku = false;
+          if (live(s)) {
+            syncDanmakuSettings();
+            if (failure) settingsStatus.textContent = failure;
+            if (!settings.hidden && settings.contains(focused) && !focused.disabled && doc.activeElement === doc.body) focused.focus({ preventScroll: true });
+            syncBar();
+          }
+        }
+      };
+      syncDanmakuSettings();
+      watch(s, doc, 'keydown', event => {
+        if (event.key !== 'Escape') return;
+        if (!settings.hidden) { event.preventDefault(); setSettingsOpen(false); }
+        release();
+      });
+      watch(s, dmToggle, 'click', () => setDanmakuVisible(!s.danmakuVisible));
+      watch(s, settingsToggle, 'click', () => setSettingsOpen(settings.hidden));
+      watch(s, defaults, 'click', () => saveDanmaku(null));
+      for (const [key, select] of selectors) watch(s, select, 'change', () => {
+        const value = Number(select.value);
+        if (PIP_DANMAKU_FIELDS.find(field => field.key === key).values.includes(value)) saveDanmaku({ [key]: value });
+      });
       const syncControls = () => {
         doc.getElementById('play').textContent = s.source.video.paused ? '播放' : '暂停';
         doc.getElementById('mute').textContent = s.source.video.muted ? '取消静音' : '静音';
@@ -7940,27 +8604,40 @@
         const record = parsePipMessage(message);
         if (!record || !s.danmakuVisible || !live(s)) return;
         record.generation = s.generation; s.queue.push(record); if (s.queue.length > 200) s.queue.shift();
+        schedulePump();
       };
       const pump = () => {
+        pumpTimer = null;
         if (!live(s)) return;
         if (!s.source.config().floatDmPlus && hover) { release(); s.actions.forEach(action => action.abort()); }
-        const area = contentRect(), now = Date.now();
+        const rect = stage.getBoundingClientRect(), area = contentRect(rect), trackHeight = 36;
+        const clip = area ? 'inset(' + [area.top - rect.top, rect.right - area.right, rect.bottom - area.bottom, area.left - rect.left].map(value => Math.max(0, value) + 'px').join(' ') + ')' : 'inset(100%)';
+        if (layer.style.clipPath !== clip) layer.style.clipPath = clip;
+        const trackCount = Math.min(80, Math.floor((area?.height || 0) / trackHeight));
+        for (const record of s.records) {
+          if (record.track >= trackCount || record.top !== area.top - rect.top + record.track * trackHeight) removeRecord(record);
+        }
         if (area && s.queue.length && !s.source.video.paused && s.records.size < 80) {
-          const track = Array.from({ length: Math.max(1, Math.floor(area.height / 36)) }, (_, i) => i).find(i => !s.tracksAt[i] || s.tracksAt[i] <= now);
+          const occupied = new Set([...s.records].map(record => record.track));
+          const track = Array.from({ length: trackCount }, (_, i) => i).find(i => !occupied.has(i));
           if (track !== undefined) {
             const record = s.queue.shift(), node = doc.createElement('div'); node.className = 'dm'; makeText(node, record);
-            node.style.color = record.color; node.style.left = (area.right - stage.getBoundingClientRect().left) + 'px';
-            node.style.top = (area.top - stage.getBoundingClientRect().top + track * 36) + 'px'; layer.appendChild(node);
-            record.node = node;
-            const duration = Math.max(6000, Math.min(14000, (area.width + node.offsetWidth) / 100 * 1000));
+            record.node = node; record.track = track; record.top = area.top - rect.top + track * trackHeight;
+            node.style.color = record.color; node.style.fontSize = danmaku.value.fontSize + 'px'; node.style.left = (area.right - rect.left) + 'px';
+            node.style.top = record.top + 'px'; layer.appendChild(node);
+            const duration = Math.max(6000, Math.min(14000, (area.width + node.offsetWidth) / 100 * 1000)) / danmaku.value.speed;
             record.animation = node.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-' + (area.width + node.offsetWidth) + 'px)' }], { duration, easing: 'linear', fill: 'forwards' });
-            s.tracksAt[track] = now + duration; s.records.add(record);
-            record.animation.onfinish = () => { node.remove(); s.records.delete(record); };
+            s.records.add(record);
+            record.animation.onfinish = () => removeRecord(record);
           }
         }
-        later(s, pump, 80);
-      }; pump();
-      s.cleanups.push(() => { s.records.forEach(record => { record.animation.cancel(); record.node.remove(); }); s.records.clear(); s.queue = []; });
+        if (s.queue.length || s.records.size) schedulePump();
+      };
+      const schedulePump = () => {
+        // 小窗可见而原页在后台时，绘制仍由小窗自己的时钟驱动。
+        if (pumpTimer === null) pumpTimer = s.pip.setTimeout(pump, 80);
+      };
+      s.cleanups.push(() => { if (pumpTimer !== null) s.pip.clearTimeout(pumpTimer); s.records.forEach(removeRecord); s.queue.length = 0; });
       notice('小窗独立弹幕暂不继承原生屏蔽词；悬停操作沿用弹幕操作开关');
     }
 
@@ -7971,7 +8648,10 @@
       const control = root.querySelector('#web-player-controller-wrap-el, .live-web-player-controller');
       const controlZ = control ? Number(s.source.window.getComputedStyle(control).zIndex) : NaN;
       // 同层时将遮罩放在控件前面；覆盖原页视频和弹幕，保留原生底栏。
-      mask.style.cssText = 'position:absolute;inset:0;z-index:' + (Number.isFinite(controlZ) && controlZ > 0 ? controlZ : 12) + ';background:#101419;color:white;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;font:16px system-ui';
+      mask.style.cssText = 'position:absolute;inset:0;z-index:' + (Number.isFinite(controlZ) && controlZ > 0 ? controlZ : 12) + ';background:var(--blx-bg);color:var(--blx-text);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;font:16px system-ui';
+      const applyMaskAppearance = state => { if (state) applyAppearanceColors(mask, state.colors, state.mode); };
+      s.pipAppearance.onChange = applyMaskAppearance;
+      applyMaskAppearance(s.pipAppearance.state);
       const label = doc.createElement('p'); label.dataset.bilivexPipSourceLabel = '1';
       label.textContent = s.source.video.paused ? '增强画中画已暂停' : '正在增强画中画中播放'; label.style.margin = '0';
       const back = doc.createElement('button'); back.type = 'button'; back.textContent = '返回直播间';
@@ -8002,8 +8682,8 @@
           if (!live(s)) return false;
           const currentSession = s;
           s.pip = pip; watch(s, pip, 'pagehide', () => { if (state.session === currentSession) stop(); });
-          const pipAppearance = createAppearanceController(pip.document, panelDocument);
-          s.cleanups.push(() => pipAppearance.dispose());
+          s.pipAppearance = createAppearanceController(pip.document, panelDocument, source.document);
+          s.cleanups.push(() => s.pipAppearance.dispose());
           buildPip(s);
           if (s.route === 'move') {
             s.moveStyle = { width: source.video.style.width, height: source.video.style.height };
@@ -8024,8 +8704,6 @@
           }
           // 就绪 Promise 返回前可能已被换房或关闭取消，不能在清理之后再插入遮罩。
           if (!live(s)) return false;
-          if (!s.openingMoveSource) { coverPipSource(s); await connectMessages(s, s.receive); }
-          if (!live(s)) return false;
           if (s.openingMoveSource) {
             const next = s.openingMoveSource, paused = s.paused;
             if (attempt || !next.current() || sharedRuntime.mediaSources?.get(next.document) !== next || next.root !== source.root ||
@@ -8043,7 +8721,9 @@
             if (paused) source.video.pause();
             continue;
           }
+          coverPipSource(s);
           state.mode = 'pip-active'; update(fallback ? '画中画生效 · 原生播放器重建，已改用捕获画面' : '画中画生效 · 悬停弹幕可 +1');
+          connectMessages(s);
           health(s); return true;
         }
         return false;
@@ -8210,19 +8890,65 @@
     return state;
   }
 
+  function pipEmojiUrl(value) {
+    if (typeof value !== 'string' || value.length > 600) return '';
+    try {
+      const url = new URL(value.startsWith('//') ? 'https:' + value : value);
+      if (!['https:', 'http:'].includes(url.protocol) || !/^i\d+\.hdslb\.com$/.test(url.hostname) || url.port || url.username || url.password) return '';
+      const legacyImage = /^\/bfs\/(?:live|emote)\/[0-9a-f]{32,64}\.(?:png|jpe?g|gif|webp|avif)(?:@[a-z0-9_.-]+)?$/i.test(url.pathname);
+      const roomImage = /^\/bfs\/garb\/[0-9a-f]{40}\.png(?:@[a-z0-9_.-]+)?$/i.test(url.pathname);
+      if (!legacyImage && !roomImage) return '';
+      // 房间表情包可能提供 HTTP 地址，小窗只以 HTTPS 加载已核对的资源。
+      url.protocol = 'https:';
+      return url.href;
+    } catch (e) { /* 无法确认的资源只显示文本。 */ }
+    return '';
+  }
+
   function parsePipMessage(message) {
     if (!/^DANMU_MSG(?::|$)/.test(String(message?.cmd || '')) || !Array.isArray(message.info)) return null;
-    const text = String(message.info[1] || ''); if (!text || text.length > 1000) return null;
+    const text = typeof message.info[1] === 'string' ? message.info[1] : '';
+    if (text.length > 1000) return null;
     const metadata = Array.isArray(message.info[0]) ? message.info[0] : [];
-    const color = Number(metadata[3]);
-    const special = metadata.find(value => value && typeof value === 'object' && !Array.isArray(value) && typeof value.url === 'string' && value.emoticon_unique);
-    let image = '';
-    if (special && special.url.length <= 600) {
-      try { const url = new URL(special.url); if (url.protocol === 'https:' && url.hostname.endsWith('.hdslb.com') && !url.username && !url.password) image = url.href; } catch (e) { /* 未知表情不可发送 */ }
+    const sourceColor = metadata[3] == null ? NaN : Number(metadata[3]);
+    const color = Number.isSafeInteger(sourceColor) && sourceColor >= 0 && sourceColor <= 0xffffff ? '#' + sourceColor.toString(16).padStart(6, '0') : '#ffffff';
+    let payload = { type: 'unknown', text: '' };
+    const parts = [];
+    const special = (metadata[12] === 1 && metadata[13] && typeof metadata[13] === 'object' ? metadata[13] : null) ||
+      metadata.slice(0, 16).find(value => value && !Array.isArray(value) && typeof value.emoticon_unique === 'string' && value.emoticon_unique);
+    if (special) {
+      const image = pipEmojiUrl(special.url);
+      const hash = emojiHashFromSrc(image), unique = roomEmoticonUnique(special.emoticon_unique);
+      const name = !unique || unique.startsWith('emoji_') ? EMOJI_ID_TO_NAME[hash] : '';
+      const label = text || (typeof special.text === 'string' && special.text.slice(0, 80)) || (name ? '[' + name + ']' : '房间专属表情');
+      parts.push({ text: label, image });
+      if (name) payload = { type: 'emoji', text: '[' + name + ']' };
+      else if (hash || unique) payload = { type: 'emoji-special', text: hash || unique, hash, ...(unique ? { unique } : {}) };
+    } else {
+      if (!text.trim()) return null;
+      const extra = metadata[15]?.extra;
+      let emotes = null, offset = 0, images = 0, known = true;
+      if (typeof extra === 'string' && extra.length <= 16384) {
+        try { emotes = JSON.parse(extra)?.emots; } catch (e) { /* 原始文字仍可读。 */ }
+      }
+      if (emotes && typeof emotes === 'object' && !Array.isArray(emotes)) {
+        for (const match of text.matchAll(/\[[^[\]\r\n]{1,40}\]/g)) {
+          const label = match[0];
+          if (!Object.hasOwn(emotes, label) || images >= 12) continue;
+          const image = pipEmojiUrl(emotes[label]?.url);
+          const name = EMOJI_ID_TO_NAME[emojiHashFromSrc(image)];
+          known = known && !!name && label === '[' + name + ']';
+          if (!image) continue;
+          if (offset < match.index) parts.push({ text: text.slice(offset, match.index) });
+          parts.push({ text: label, image });
+          offset = match.index + label.length;
+          images += 1;
+        }
+      }
+      if (offset < text.length) parts.push({ text: text.slice(offset) });
+      if (known) payload = { type: images ? (parts.length === 1 ? 'emoji' : 'mixed') : 'text', text };
     }
-    const hash = emojiHashFromSrc(image);
-    const payload = image ? (EMOJI_ID_TO_NAME[hash] ? { type: 'emoji', text: '[' + EMOJI_ID_TO_NAME[hash] + ']' } : hash ? { type: 'emoji-special', text: hash, hash } : { type: 'unknown', text: '' }) : special ? { type: 'unknown', text: '' } : { type: 'text', text };
-    return { text, image, payload, color: Number.isSafeInteger(color) && color >= 0 && color <= 0xffffff ? '#' + color.toString(16).padStart(6, '0') : '#ffffff', busy: false };
+    return { text, parts, payload, color, busy: false };
   }
 
   function mediaIsBusy() { return !!sharedRuntime.mediaController && sharedRuntime.mediaController.mode !== 'idle'; }
@@ -8821,42 +9547,283 @@
     playerEnhancementState.timer = setTimeout(() => { runPlayerEnhancements(sequence); }, delay);
   }
 
-  function reloadP2PWindow(targetWindow, enabled) {
-    try {
-      const currentHref = targetWindow.location.href;
-      const target = prepareP2PUrl(currentHref, enabled, targetWindow.sessionStorage);
-      if (!target.changed) return false;
-      const recent = readSessionJson(targetWindow.sessionStorage, P2P_RELOAD_MARKER_KEY);
-      if (recent && recent.enabled === enabled && recent.href === target.href && Date.now() - recent.at < 10000) return false;
-      writeSessionJson(targetWindow.sessionStorage, P2P_RELOAD_MARKER_KEY, {
-        enabled,
-        href: target.href,
-        at: Date.now(),
-      });
-      targetWindow.location.replace(target.href);
-      return true;
-    } catch (e) {
-      return false;
-    }
+  let p2pObserver = null, p2pObservedRoot = null, p2pNavigationTimer = null;
+  let p2pActionTimer = null;
+  let p2pGeneration = 0, p2pDraftWait = '', p2pStatusNote = '', p2pPlayback = null, p2pStartupVisit = '';
+
+  function p2pPlayerRoots(doc) {
+    const selector = '#live-player, .live-player-mounter';
+    return [...doc.querySelectorAll(selector)].filter(root => root.getClientRects().length &&
+      !root.parentElement?.closest(selector) && root.querySelector('video, .web-player-error-panel, .live-web-player-controller, [data-bilivex-pip-source], #bilivex-audio-mode'));
   }
 
-  function reloadPlayerForP2P(enabled) {
-    playbackControllers.forEach(item => item.interrupt('播放器即将重载，自动追帧已停止'));
-    if (document !== panelDocument) return false;
-    if (mediaIsBusy()) { getMediaController().stop('正在退出媒体模式并重载播放器', false).then(() => reloadPlayerForP2P(enabled)); return true; }
-    const frames = Array.from(panelDocument.querySelectorAll('iframe'));
-    for (const frame of frames) {
+  function p2pPlayerTarget() {
+    const candidates = liveUiDocuments().flatMap(doc => {
       try {
-        if (!frame.contentWindow || !isP2PManagedPage(frame.contentWindow.location.href) ||
-            !/\/blanc\/\d+/.test(frame.contentWindow.location.pathname)) continue;
-        const reloading = reloadP2PWindow(frame.contentWindow, enabled);
-        if (reloading) showToast('正在按新设置重载播放器');
-        return reloading;
-      } catch (e) {}
+        const view = doc.defaultView;
+        if (doc !== panelDocument && !view.location.pathname.startsWith('/blanc/')) return [];
+        const rooms = p2pRoomAliases(view);
+        return rooms.length ? p2pPlayerRoots(doc).map(root => ({ doc, view, root, rooms, href: view.location.href })) : [];
+      } catch (error) { return []; }
+    });
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
+  function p2pErrorCode(root) {
+    const code = root.querySelector(P2P_ERROR_SELECTOR);
+    if (!code?.getClientRects().length || code.ownerDocument.defaultView.getComputedStyle(code).visibility !== 'visible') return '';
+    const text = code.textContent.trim();
+    const tip = code.closest('.web-player-error-panel')?.querySelector('.web-player-error-tip')?.textContent.trim() || '';
+    return /^status:\s*92006$/i.test(text) && tip.startsWith('无可播放直播流') ? '92006' : text ? 'other' : '';
+  }
+
+  function p2pHasDraft(target) {
+    return liveUiDocuments().some(doc => {
+      try {
+        let view = doc.defaultView;
+        while (view !== target.view && view !== panelWindow) view = view.parent;
+        if (view !== target.view) return false;
+        const drafts = doc.querySelector('[data-panel-drafts]');
+        return (drafts && !drafts.hidden) ||
+          !!doc.querySelector('[data-bilivex-composing-input]') ||
+          [...doc.querySelectorAll('textarea, input.chat-input, input[data-chat-input]')].some(input => input.value.trim());
+      } catch (error) { return true; }
+    });
+  }
+
+  function publishP2PStatus() {
+    if (document === panelDocument) refreshPanelStatus();
+    else panelDocument.dispatchEvent(new panelWindow.Event(P2P_STATUS_EVENT));
+  }
+
+  function p2pCanRecover(target, owned) {
+    if (target.doc !== document || !cfg.blockP2PUpload || !owned || owned.token !== p2pStartupToken ||
+        owned.topRoom !== liveRoomPathId(panelWindow.location.href) ||
+        p2pErrorCode(target.root) !== '92006' || getLivePlayerInfo(getPageLivePlayer())?.liveStatus !== 1) return false;
+    const video = findActiveLiveVideo(target.root);
+    return !(video?.readyState >= 3 && !video.paused);
+  }
+
+  function receiveP2PAction() {
+    const element = document.documentElement;
+    const raw = element?.getAttribute(P2P_ACTION_ATTRIBUTE);
+    if (document === panelDocument || !raw) return;
+    element.removeAttribute(P2P_ACTION_ATTRIBUTE);
+    let request;
+    try { request = JSON.parse(raw); }
+    catch (error) { return; }
+    if (!request || !['setting', 'retry', 'restore'].includes(request.action) || typeof request.enabled !== 'boolean' ||
+        request.action === 'restore' && request.enabled) return;
+    const deadline = Date.now() + 2000;
+    const apply = () => {
+      p2pActionTimer = null;
+      if (!nativeSendPageActive || request.href !== location.href || request.topHref !== panelWindow.location.href) return;
+      const target = p2pPlayerTarget();
+      if (target?.doc !== document || target.href !== request.href) return;
+      const enabled = loadCfg().blockP2PUpload;
+      if (request.action !== 'restore' && enabled !== request.enabled) {
+        // 顶层提交后，油猴可能稍后才把同一份设置送到播放子页。
+        if (Date.now() < deadline) p2pActionTimer = setTimeout(apply, 100);
+        else {
+          element.setAttribute(P2P_NOTE_ATTRIBUTE, JSON.stringify([target.href, '播放子页尚未收到新设置，请保存草稿后重新进入本房']));
+          publishP2PStatus();
+        }
+        return;
+      }
+      cfg = { ...cfg, blockP2PUpload: enabled };
+      reloadPlayerForP2P(request.enabled, request.action, target.root);
+      observeP2PPlayer();
+    };
+    clearTimeout(p2pActionTimer);
+    p2pActionTimer = setTimeout(apply, 0);
+  }
+
+  function reloadPlayerForP2P(enabled, action = 'setting', expected = null) {
+    const generation = ++p2pGeneration;
+    const target = p2pPlayerTarget();
+    const current = () => {
+      const source = p2pPlayerTarget();
+      return roomRuntimeCurrent() && nativeSendPageActive && generation === p2pGeneration &&
+        source?.doc === target?.doc && source?.root === target?.root && source?.href === target?.href;
+    };
+    const note = message => {
+      if (target) target.doc.documentElement.setAttribute(P2P_NOTE_ATTRIBUTE, JSON.stringify([target.href, message]));
+      else p2pStatusNote = message;
+      publishP2PStatus();
+    };
+    if (!target || expected && expected !== target.root) {
+      if (action !== 'automatic') note('无法确认唯一播放器，请保存草稿后重新进入房间');
+      return false;
     }
-    const reloading = reloadP2PWindow(panelWindow, enabled);
-    if (reloading) showToast('正在按新设置重载播放器');
-    return reloading;
+    if (target.doc !== document) {
+      if (document !== panelDocument || action === 'automatic') return false;
+      try {
+        const element = target.doc.documentElement;
+        if (element.hasAttribute(P2P_OWNER_ATTRIBUTE)) {
+          // 活动播放器在自己的文档中异步处理导航，避免设置回调跨文档同步重载。
+          element.setAttribute(P2P_ACTION_ATTRIBUTE, JSON.stringify({ enabled, action, href: target.href, topHref: location.href }));
+          target.doc.dispatchEvent(new target.view.Event(P2P_ACTION_EVENT));
+          return true;
+        }
+      } catch (error) { /* 播放文档已换房或卸载时保留当前地址。 */ }
+      note('播放器尚未准备好应用设置，请保存草稿后重新进入房间');
+      return false;
+    }
+    const ledger = readP2PLedger(target.view);
+    if (!ledger) { note('无法确认取流地址，已保留原地址'); return false; }
+    const state = p2pPageState(target.view);
+    const owned = p2pOwnedEntry(target.href, state?.[P2P_ENTRY_KEY], ledger.entries, target.rooms);
+    const paused = p2pPauseFor(ledger, target.rooms);
+    if (enabled ? p2pHasDisabledMode(target.href) || !p2pEnabledUrl(target.href) : !owned) return false;
+    if (enabled && paused && action !== 'retry') return false;
+    const manuallyRestoring = action === 'restore';
+    if (action === 'automatic' && (paused || p2pDraftWait === target.href || !p2pCanRecover(target, owned))) return false;
+    if (p2pHasDraft(target)) {
+      p2pDraftWait = target.href;
+      note('播放器重载会影响草稿，请先保存或清空草稿，再操作本房取流');
+      return false;
+    }
+    const navigate = () => {
+      if (!current() || p2pHasDraft(target) || (!manuallyRestoring && cfg.blockP2PUpload !== (action === 'automatic' || enabled))) return false;
+      const latest = readP2PLedger(target.view);
+      if (!latest) return false;
+      const latestToken = p2pPageState(target.view)?.[P2P_ENTRY_KEY];
+      const latestOwned = p2pOwnedEntry(target.href, latestToken, latest.entries, target.rooms);
+      if (!enabled && latestOwned?.token !== owned.token) return false;
+      const existingPause = p2pPauseFor(latest, target.rooms);
+      if (action === 'automatic' && (existingPause || !p2pCanRecover(target, latestOwned))) return false;
+      if (action === 'retry' && existingPause) latest.paused = latest.paused.filter(item => item !== existingPause);
+      if (action === 'automatic' || manuallyRestoring) {
+        if (existingPause) latest.paused = latest.paused.filter(item => item !== existingPause);
+        latest.paused.push({ rooms: [...new Set([...(existingPause?.rooms || []), ...target.rooms])],
+          original: owned.restore.split('#')[0], phase: 'moving', at: Date.now() });
+      }
+      if ((action === 'automatic' || manuallyRestoring || action === 'retry' && existingPause) && !writeP2PLedger(target.view, latest)) {
+        note('无法保存本房暂停状态，已保留原地址');
+        return false;
+      }
+      let pendingHref = target.href;
+      const failed = () => {
+        try {
+          if (target.view.document !== target.doc || target.view.location.href !== pendingHref) return;
+          target.view.history.replaceState(state, '', target.href);
+          const stored = readP2PLedger(target.view);
+          const pause = p2pPauseFor(stored, target.rooms);
+          if (pause) { pause.phase = 'failed'; writeP2PLedger(target.view, stored); }
+          note('播放器重载未完成，请手动恢复原生取流');
+        } catch (error) { /* 导航后旧文档失效。 */ }
+      };
+      try {
+        if (!applyP2PAddress(target.view, enabled, latest, target.rooms)) return false;
+        pendingHref = target.view.location.href;
+        p2pDraftWait = '';
+        p2pStatusNote = '';
+        target.doc.documentElement.removeAttribute(P2P_NOTE_ATTRIBUTE);
+        playbackControllers.forEach(item => item.interrupt('播放器即将重载，自动追帧已停止'));
+        clearTimeout(p2pNavigationTimer);
+        p2pNavigationTimer = setTimeout(() => { p2pNavigationTimer = null; failed(); }, 5000);
+        target.view.location.reload();
+        if (action === 'automatic' || manuallyRestoring) showToast('正在恢复原生取流，可能重新启用 P2P');
+        else showToast('正在按新设置重载播放器');
+        return true;
+      } catch (error) {
+        clearTimeout(p2pNavigationTimer);
+        p2pNavigationTimer = null;
+        failed();
+        return false;
+      }
+    };
+    if (mediaIsBusy()) {
+      getMediaController().stop('正在退出媒体模式并重载播放器', true).then(navigate);
+      return true;
+    }
+    return navigate();
+  }
+
+  function checkP2PPlayer() {
+    if (!roomRuntimeCurrent() || !nativeSendPageActive) return;
+    const ledger = readP2PLedger(window);
+    const rooms = ledger && p2pRoomAliases(window);
+    const paused = rooms?.length && p2pPauseFor(ledger, rooms);
+    if (!cfg.blockP2PUpload && !paused) return;
+    const roots = p2pPlayerRoots(document);
+    if (roots.length !== 1) return;
+    const [root] = roots;
+    if (paused) {
+      if (paused.phase !== 'moving' || p2pNavigationTimer !== null) return;
+      const target = p2pPlayerTarget();
+      if (!target || target.root !== root) return;
+      const arrived = p2pSameAddress(location.href, paused.original, paused.rooms);
+      const video = findActiveLiveVideo(root), time = video?.currentTime;
+      if (p2pPlayback?.video !== video) p2pPlayback = { video, time };
+      const error = p2pErrorCode(root);
+      if (arrived && !error && video?.readyState >= 2 && !video.paused && time > p2pPlayback?.time) {
+        paused.phase = 'restored';
+      } else if (arrived && error || Date.now() - paused.at >= 15000) {
+        paused.phase = 'failed';
+      } else return;
+      p2pPlayback = null;
+      if (writeP2PLedger(window, ledger)) publishP2PStatus();
+      return;
+    }
+    // 晚注入时播放器可能已读过旧地址。确认唯一来源后仅补一次真实导航。
+    if (!p2pStartupToken && (window === panelWindow || p2pEmbedMatches(window))) {
+      const entry = p2pOwnedEntry(location.href, p2pPageState(window)?.[P2P_ENTRY_KEY], ledger.entries, rooms);
+      p2pStartupToken = p2pNavigationToken(window, entry, rooms);
+      const visit = location.href.split('#')[0];
+      if (!entry && p2pStartupVisit !== visit && !p2pHasDisabledMode(location.href) && p2pEnabledUrl(location.href) &&
+          getLivePlayerInfo(getPageLivePlayer())?.liveStatus === 1 && p2pPlayerTarget()?.root === root) {
+        p2pStartupVisit = visit;
+        reloadPlayerForP2P(true, 'setting', root);
+        return;
+      }
+    }
+    if (p2pStartupToken && p2pErrorCode(root) === '92006') reloadPlayerForP2P(false, 'automatic', root);
+  }
+
+  function observeP2PPlayer() {
+    const root = cfg.blockP2PUpload ? document.querySelector('#live-player, .live-player-mounter') : null;
+    if (root !== p2pObservedRoot) {
+      p2pObserver?.disconnect();
+      p2pObserver = null;
+      p2pObservedRoot = root;
+      if (root) {
+        p2pObserver = new MutationObserver(records => {
+          if (records.some(record => {
+            const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+            return element?.closest('.web-player-error-panel') || [...record.addedNodes].some(node => node.nodeType === 1 &&
+              (node.matches('.web-player-error-panel') || node.querySelector('.web-player-error-panel')));
+          })) checkP2PPlayer();
+        });
+        p2pObserver.observe(root, { childList: true, subtree: true, characterData: true, attributes: true,
+          attributeFilter: ['class', 'style', 'hidden'] });
+      }
+    }
+    checkP2PPlayer();
+  }
+
+  function refreshP2PPanel(panel) {
+    const status = panel.querySelector('[data-p2p-status]');
+    if (!status) return;
+    const target = p2pPlayerTarget();
+    const ledger = target && readP2PLedger(target.view);
+    const paused = p2pPauseFor(ledger, target?.rooms || []);
+    const owned = ledger && p2pOwnedEntry(target.href, p2pPageState(target.view)?.[P2P_ENTRY_KEY], ledger.entries, target.rooms);
+    const active = target && p2pHasDisabledMode(target.href);
+    const messages = { moving: '正在恢复原生取流，可能重新启用 P2P', restored: '本房已恢复原生取流，可能重新启用 P2P',
+      failed: '未确认播放恢复，本房已暂停防止 P2P 上传，原生取流可能重新启用 P2P' };
+    let note = '';
+    try {
+      const recorded = JSON.parse(target?.doc.documentElement.getAttribute(P2P_NOTE_ATTRIBUTE) || 'null');
+      if (recorded?.[0] === target?.href && typeof recorded?.[1] === 'string') note = recorded[1];
+    } catch (error) { /* 旧文档或陈旧状态不参与本房显示。 */ }
+    const unowned = active && !owned ? '当前取流参数来源未确认。如遇播放异常，请关闭开关，再从原始房间入口进入' : '';
+    const manual = active && owned && p2pErrorCode(target.root) === '92006' ? '当前播放器无法取流，可手动恢复原生取流' : '';
+    const message = note || p2pStatusNote || messages[paused?.phase] || unowned || manual || (cfg.blockP2PUpload ?
+      active ? '本房已请求无 P2P 取流模式' : '本房尚未应用防止 P2P 上传，或播放器来源未确认' : '防止 P2P 上传已关闭');
+    if (status.textContent !== message) status.textContent = message;
+    panel.querySelector('[data-p2p-restore]').hidden = !owned || paused?.phase === 'moving';
+    panel.querySelector('[data-p2p-retry]').hidden = !cfg.blockP2PUpload || !target || !!active || paused?.phase === 'moving';
   }
 
   // ---------- 同步状态与温和追帧：媒体写入始终由来源文档执行 ----------
@@ -9728,6 +10695,7 @@
   function initRoom() {
     if (!roomRuntimeCurrent()) return;
     registerMediaSource();
+    observeP2PPlayer();
     refreshQualityEnhancement();
     if (!playbackController) playbackController = createPlaybackController();
     playbackController.refresh();
@@ -9764,6 +10732,7 @@
         } catch (error) { /* 保留上次确认状态，下一次现有守卫再核对。 */ }
       }
       registerMediaSource();
+      observeP2PPlayer();
       playbackController?.refresh();
       refreshEntryPresentation();
       dmController?.refresh();
@@ -9899,6 +10868,9 @@
       listenLifecycle(document, 'webkitfullscreenchange', onFullscreenChange);
       listenLifecycle(document, 'canplay', onPlayerReady, true);
       listenLifecycle(document, 'playing', onPlayerReady, true);
+      listenLifecycle(document, 'timeupdate', event => {
+        if (event.target?.tagName === 'VIDEO' && p2pPlayback) checkP2PPlayer();
+      }, true);
       listenLifecycle(document, 'load', event => {
         if (event.target?.tagName !== 'IFRAME' || !roomRuntimeCurrent()) return;
         refreshPanelStatus();
@@ -9911,6 +10883,7 @@
     const onPageShow = (event) => {
       if (!roomRuntimeCurrent()) return;
       nativeSendPageActive = true;
+      if (document !== panelDocument) document.documentElement?.setAttribute(P2P_OWNER_ATTRIBUTE, '');
       if (event.persisted) sharedRuntime.mediaController?.resumePage(document);
       if (sharedRuntime.panelLeavingDocument === document) { sharedRuntime.panelLeavingDocument = null; sharedRuntime.restorePanel?.(getUiHost()); }
       if (event.persisted && purifyController) purifyController.resume();
@@ -9919,6 +10892,18 @@
       if (event.persisted) { playbackController?.resume(); refreshQualityEnhancement(); }
     };
     const onPageHide = (event) => {
+      ++p2pGeneration;
+      clearTimeout(p2pActionTimer);
+      p2pActionTimer = null;
+      clearTimeout(p2pNavigationTimer);
+      p2pNavigationTimer = null;
+      p2pObserver?.disconnect();
+      p2pObserver = null;
+      p2pObservedRoot = null;
+      p2pPlayback = null;
+      document.documentElement?.removeAttribute(P2P_OWNER_ATTRIBUTE);
+      document.documentElement?.removeAttribute(P2P_ACTION_ATTRIBUTE);
+      document.documentElement?.removeAttribute(P2P_NOTE_ATTRIBUTE);
       disposeQualityObservation();
       if (event.persisted) playbackController?.suspend(); else playbackController?.dispose();
       if (document === panelDocument) sharedRuntime.entryController?.suspend();
@@ -9998,8 +10983,11 @@
     if (document === panelDocument) listenLifecycle(panelDocument, PURIFY_STATUS_EVENT, refreshPanelStatus);
     if (document === panelDocument) {
       listenLifecycle(panelDocument, DM_STATUS_EVENT, () => { refreshPanelStatus(); refreshEntryPresentation(); });
+      listenLifecycle(panelDocument, P2P_STATUS_EVENT, refreshPanelStatus);
       listenLifecycle(panelDocument, 'bilivex-entry-composition-change', () => refreshEntryPresentation());
     } else {
+      document.documentElement?.setAttribute(P2P_OWNER_ATTRIBUTE, '');
+      listenLifecycle(document, P2P_ACTION_EVENT, receiveP2PAction);
       listenLifecycle(panelDocument, DM_REAPPLY_EVENT, () => refreshDmPreferences(true));
       listenLifecycle(panelDocument, DM_ROOM_EVENT, () => { registerMediaSource(); dmController?.refresh(); });
     }
@@ -10074,11 +11062,11 @@
     spaWatching = true;
     let lastUrl = liveRoomPathId(location.href);
     let queued = false;
-    const lifecycleSelector = '#bilivex-panel, iframe, .chat-history-list, .chat-history-panel, .brush-prompt, .chat-overlay-layer, .chat-control-panel, button.send-btn, input.chat-input, textarea.chat-input,' +
+    const lifecycleSelector = '#bilivex-panel, iframe, .chat-history-list, .chat-history-panel, .brush-prompt, .chat-overlay-layer, .chat-control-panel, button.send-btn, div.send-btn-wrapper, input.chat-input, textarea.chat-input,' +
       '.gift-control-section.gift-control-panel, .right-module-measure, .rank-entries, .activity-gather-entry.activity-entry,' +
       '.bili-danmaku-x-dm-rotate, .danmaku-item-container, .web-player-danmaku, #live-player,' +
       '.live-web-player-controller, #web-player-controller-wrap-el .right-area, .quality-wrap,' +
-      '#live-player .left-area, #live-player video';
+      '#live-player .left-area, #live-player video, .web-player-error-panel';
     const touchesLifecycle = (records) => records.some((record) => {
       const nodes = Array.from(record.addedNodes).concat(Array.from(record.removedNodes));
       // 活动页会持续插入含 iframe 的大型容器；只响应直接变动的生命周期节点，
@@ -10099,6 +11087,15 @@
         const panelMissing = !getPanelRoot();
         if (currentUrlChanged || panelMissing) {
           if (currentUrlChanged) {
+            ++p2pGeneration;
+            clearTimeout(p2pNavigationTimer);
+            p2pNavigationTimer = null;
+            p2pDraftWait = '';
+            p2pStatusNote = '';
+            p2pPlayback = null;
+            p2pStartupToken = '';
+            p2pStartupVisit = '';
+            document.documentElement?.removeAttribute(P2P_NOTE_ATTRIBUTE);
             playbackControllers.forEach(item => item.interrupt('直播间已变化，旧播放任务已取消'));
             if (sharedRuntime.mediaController?.session?.source.document === document || sharedRuntime.mediaController?.recovery?.source.document === document || document === panelDocument) sharedRuntime.mediaController?.stop('直播间已变化', false);
             cancelNativeSends('直播间已变化，任务已取消');
@@ -10106,7 +11103,7 @@
             stopActiveLike(true, '直播间已变化');
             stopWheelForRoomChange();
             resetPlayerEnhancementSchedule();
-            if (cfg.blockP2PUpload) applyEarlyP2PSetting(true);
+            // 同页换房时播放器可能已取流，待确认新房唯一来源后走补应用导航。
             lastUrl = liveRoomPathId(location.href);
             if (document === panelDocument) panelDocument.dispatchEvent(new panelWindow.Event(DM_ROOM_EVENT));
           }
